@@ -83,6 +83,7 @@ PUBLISHING.md           where it's published and the release steps
 python make.py test      # both test suites
 python make.py build     # version check, validate, test, build dist/shape_draw-<version>.zip
 python make.py install   # build, then install into your Blender
+python make.py uitest    # opens Blender and clicks, drags and types through every feature
 ```
 
 Blender is found automatically; set `BLENDER` to its path if it isn't.

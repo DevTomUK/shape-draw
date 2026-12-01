@@ -2,3 +2,4 @@ __pycache__/
 *.zip
 /dist/
 .ruff_cache/
+tests/_ui_preview.png

@@ -62,4 +62,7 @@ sp = sd.smooth_point(c((0, 0)), c((1, 1)), c((2, 0)))
 assert sp["smooth"] and abs(sp["h_in"][1] - 1) < 1e-9 and sp["h_in"][0] < 1 < sp["h_out"][0]
 assert sd.corner_point(sp)["h_in"] == (1, 1)
 assert sd.outline_ok([c((0, 0)), c((1, 0)), c((0, 1))]) and not sd.outline_ok([c((0, 0)), c((1, 0))])
+spans = sd.dash_spans(100, 7, 5)
+assert spans[0] == (0.0, 0.07) and abs(spans[1][0] - 0.12) < 1e-9 and spans[-1][1] <= 1.0 and len(spans) == 9
+assert sd.dash_spans(0) == [] and sd.dash_spans(3) == [(0.0, 1.0)]
 print("SMOKE_OK")

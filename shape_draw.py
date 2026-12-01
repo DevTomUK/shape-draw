@@ -258,6 +258,18 @@ def corner_point(p):
     return {"co": p["co"], "h_in": p["co"], "h_out": p["co"], "smooth": False}
 
 
+def dash_spans(length_px, dash=7.0, gap=5.0):
+    """(t0, t1) pieces of a line `length_px` long on screen, as fractions of the line."""
+    if length_px <= 1e-6:
+        return []
+    spans, pos = [], 0.0
+    while pos < length_px:
+        end = min(pos + dash, length_px)
+        spans.append((pos / length_px, end / length_px))
+        pos += dash + gap
+    return spans
+
+
 def outline_ok(points):
     """Enough points to close a shape: 3, or 2 with a curve between them."""
     return len(points) >= 3 or (len(points) == 2 and any(q["smooth"] for q in points))
@@ -568,6 +580,7 @@ COL_FILL = (1.0, 0.62, 0.15, 0.16)
 COL_POINT = (1.0, 1.0, 1.0, 1.0)
 COL_FIRST = (0.35, 1.0, 0.45, 1.0)
 COL_HANDLE = (0.55, 0.8, 1.0, 1.0)
+COL_ARROW = (1.0, 1.0, 1.0, 0.9)
 
 
 def _shader(name):
@@ -594,6 +607,20 @@ def _draw_tris(coords, indices, color):
     sh.bind()
     sh.uniform_float("color", color)
     batch.draw(sh)
+
+
+def _draw_dashed(context, pairs, color, width=1.5, dash=7.0, gap=5.0):
+    """Dashed 3D lines (a, b), with dashes a constant size on screen."""
+    coords = []
+    for a, b in pairs:
+        pa = view3d_utils.location_3d_to_region_2d(context.region, context.region_data, a)
+        pb = view3d_utils.location_3d_to_region_2d(context.region, context.region_data, b)
+        if pa is None or pb is None:
+            coords += [a, b]
+            continue
+        for t0, t1 in dash_spans((pb - pa).length, dash, gap):
+            coords += [a.lerp(b, t0), a.lerp(b, t1)]
+    _draw_lines(coords, color, width)
 
 
 def _draw_points(coords, color, size=8.0):
@@ -1298,7 +1325,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self._update_height(context, event)
 
         if self.stage == 'EXTRUDE':
-            shown = self.typed if self.typed else f"{self.cur_height:.3f}"
+            shown = self.typed if self.typed else format_length(context, self.cur_height)
             context.area.header_text_set(f"Height: {shown}")
         return {'RUNNING_MODAL'}
 
@@ -1325,7 +1352,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self._draw_face_highlight()
             plane = self.plane or self.hover_plane
             if plane is not None:
-                self._draw_shape(plane)
+                self._draw_shape(context, plane)
         finally:
             gpu.state.blend_set('NONE')
             gpu.state.depth_test_set('LESS_EQUAL')
@@ -1388,7 +1415,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             loop += [face[i], face[(i + 1) % len(face)]]
         _draw_lines(loop, (*COL_HANDLE[:3], 0.35 if locked else 0.9), 1.5 if locked else 2.5)
 
-    def _draw_shape(self, plane):
+    def _draw_shape(self, context, plane):
         pts = self._preview_points()
         h_vec = plane[1] * (self.cur_height if self.stage == 'EXTRUDE' else 0.0)
         to_w = lambda xy: self._to_world(xy, plane)
@@ -1407,29 +1434,20 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                     tris = geometry.tessellate_polygon([[Vector((x, y, 0)) for x, y in poly2d]])
                 except Exception:
                     tris = []
+                # Only the drawn shape is filled; while extruding, the rest is lines,
+                # so the shape stays readable instead of stacking up into a solid block.
                 _draw_tris(ring, list(tris), COL_FILL)
-                if self.stage == 'EXTRUDE':
-                    top = [p + h_vec for p in ring]
-                    _draw_tris(top, list(tris), COL_FILL)
-                    walls, idx = [], []
-                    for i in range(len(ring)):
-                        j = (i + 1) % len(ring)
-                        k = len(walls)
-                        walls += [ring[i], ring[j], top[j], top[i]]
-                        idx += [(k, k + 1, k + 2), (k, k + 2, k + 3)]
-                    _draw_tris(walls, idx, COL_FILL)
 
             if self.stage == 'EXTRUDE':
                 loop = []
                 for i in range(len(ring)):
                     loop += [ring[i], ring[(i + 1) % len(ring)]]
-                _draw_lines(loop, COL_LINE, 2.0)
-                _draw_lines([v for p in loop for v in [p + h_vec]], COL_LINE, 2.0)
-                verts = []
-                for s, w in zip(samples, ring, strict=True):
-                    if s[1]:
-                        verts += [w, w + h_vec]
-                _draw_lines(verts, COL_LINE, 2.0)
+                _draw_lines(loop, COL_LINE, 2.5)                                    # the drawn shape
+                _draw_lines([p + h_vec for p in loop], COL_LINE_SOFT, 1.5)          # where it ends up
+                verts = [(w, w + h_vec) for s, w in zip(samples, ring, strict=True) if s[1]]
+                _draw_dashed(context, verts, COL_LINE_SOFT, 1.5)                    # the pull, per corner
+                base = self._to_world(self.anchor_xy, plane)
+                _draw_dashed(context, [(base, base + h_vec)], COL_ARROW, 2.0, 9.0, 5.0)  # the arrow's shaft
             elif self.mode != 'OUTLINE':  # quick shapes are always closed
                 loop = []
                 for i in range(len(ring)):
@@ -1547,18 +1565,35 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             if self.stage != 'EXTRUDE' or not self.pts:
                 return
             plane = self.plane
-            anchor = self._to_world(self.anchor_xy) + plane[1] * self.cur_height
-            px = self._to_px(context, anchor)
+            base = self._to_world(self.anchor_xy)
+            tip = base + plane[1] * self.cur_height
+            px = self._to_px(context, tip)
             if px is None:
                 return
-            text = self.typed + "_" if self.typed else f"{self.cur_height:.2f} m"
+            pb = self._to_px(context, base)
+            direction = (px - pb) if pb is not None else Vector((0.0, 1.0))
+            if direction.length < 4.0:  # no height yet, or looking straight down the arrow
+                direction = Vector((0.0, 1.0 if self.cur_height >= 0 else -1.0))
+            direction.normalize()
+            side = Vector((-direction.y, direction.x))
+            shaft = (px - pb).length if pb is not None else 0.0
+            if abs(self.cur_height) > 1e-6 and shaft > 18.0:  # room for a head on the shaft
+                head = [px, px - direction * 14 + side * 6, px - direction * 14 - side * 6]
+                gpu.state.blend_set('ALPHA')
+                sh = _shader('UNIFORM_COLOR')
+                sh.bind()
+                sh.uniform_float("color", COL_ARROW)
+                batch_for_shader(sh, 'TRIS', {"pos": [(v.x, v.y) for v in head]}).draw(sh)
+                gpu.state.blend_set('NONE')
+            text = self.typed + "_" if self.typed else format_length(context, self.cur_height)
             font = 0
             blf.size(font, 16)
-            w, _h = blf.dimensions(font, text)
+            w, h = blf.dimensions(font, text)
+            label = px + direction * 22  # just past the arrowhead
             blf.color(font, 1, 1, 1, 1)
             blf.enable(font, blf.SHADOW)
             blf.shadow(font, 3, 0, 0, 0, 0.8)
-            blf.position(font, px.x - w / 2, px.y + 14, 0)
+            blf.position(font, label.x - w / 2, label.y - h / 2, 0)
             blf.draw(font, text)
             blf.disable(font, blf.SHADOW)
         except Exception as exc:
@@ -1999,7 +2034,8 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
     bl_icon = "ops.curve.pen"
     bl_widget = None
     bl_keymap = (
-        ("view3d.shape_draw", {"type": 'LEFTMOUSE', "value": 'PRESS'}, None),
+        # "any": a first click with Ctrl (free placement) or Shift (square) held must still start
+        ("view3d.shape_draw", {"type": 'LEFTMOUSE', "value": 'PRESS', "any": True}, None),
         ("view3d.shape_draw_edit", {"type": 'E', "value": 'PRESS'}, None),
         # Choose the shape before the first click too (while drawing, the tool handles these itself)
         ("view3d.shape_draw_mode", {"type": 'P', "value": 'PRESS'}, {"properties": [("mode", 'OUTLINE')]}),

@@ -1,0 +1,449 @@
+"""End-to-end UI test: real key presses and mouse drags through Blender's own keymap.
+
+    python make.py uitest
+
+(or: blender --factory-startup --enable-event-simulate --window-geometry 0 0 1600 900
+         --python tests/ui_events_test.py)
+
+Opens its own Blender window, so it can't run in CI (no display there) and doesn't touch
+your own Blender. Every scenario queues its events in one timer tick and checks the result
+in the next, since simulated events are handled between ticks. Prints one UI_CHECK line per
+check and UI_TEST_PASSED or UI_TEST_FAILED at the end.
+"""
+import os
+import sys
+
+import bpy
+from bpy_extras import view3d_utils
+from mathutils import Euler, Vector
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import shape_draw as sd  # noqa: E402
+
+sd.register()
+
+failures = []
+state = {}
+
+
+def check(name, ok, detail=""):
+    print(f"UI_CHECK {'ok  ' if ok else 'FAIL'} {name} {detail}")
+    if not ok:
+        failures.append(name)
+
+
+# -- window, coordinates, events ---------------------------------------------------
+
+def ui():
+    win = bpy.context.window_manager.windows[0]
+    area = next(a for a in win.screen.areas if a.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    return win, area, region
+
+
+def px(x, y, z=0.0):
+    """Window pixel of a world point."""
+    _w, area, region = ui()
+    p = view3d_utils.location_3d_to_region_2d(region, area.spaces.active.region_3d, Vector((x, y, z)))
+    return int(round(region.x + p.x)), int(round(region.y + p.y))
+
+
+def ev(t, v, xy, **mods):
+    win = ui()[0]
+    # Simulated key events can pick up the real cursor, so put it where the test is pointing.
+    win.cursor_warp(xy[0], xy[1])
+    win.event_simulate(type=t, value=v, x=xy[0], y=xy[1], **mods)
+
+
+def move(xy):
+    ev('MOUSEMOVE', 'NOTHING', xy)
+
+
+def key(t, xy, **mods):
+    ev(t, 'PRESS', xy, **mods)
+    ev(t, 'RELEASE', xy, **mods)
+
+
+def click(xy):
+    move(xy)
+    key('LEFTMOUSE', xy)
+
+
+def drag(a, b, steps=6, **mods):
+    move(a)
+    ev('LEFTMOUSE', 'PRESS', a, **mods)
+    for k in range(1, steps + 1):
+        move((a[0] + (b[0] - a[0]) * k // steps, a[1] + (b[1] - a[1]) * k // steps))
+    ev('LEFTMOUSE', 'RELEASE', b, **mods)
+
+
+def type_text(text, xy):
+    names = {'.': 'PERIOD', '-': 'MINUS'}
+    digits = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE']
+    for ch in text:
+        key(names.get(ch) or digits[int(ch)], xy)
+
+
+def tool_props():
+    tool = bpy.context.workspace.tools.from_space_view3d_mode('OBJECT')
+    return tool.operator_properties("view3d.shape_draw")
+
+
+def new_objects():
+    before = state.get("names", set())
+    now = {o.name for o in bpy.data.objects}
+    state["names"] = now
+    return [bpy.data.objects[n] for n in sorted(now - before)]
+
+
+def modal_ops():
+    return [o.bl_idname for o in ui()[0].modal_operators]
+
+
+def dims(ob):
+    bpy.context.view_layer.update()
+    return [round(v, 3) for v in ob.dimensions]
+
+
+def volume(ob):
+    import bmesh
+    bpy.context.view_layer.update()
+    me = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    v = bm.calc_volume(signed=True)
+    bm.free()
+    return round(v, 3)
+
+
+# -- scenarios ---------------------------------------------------------------------
+
+def setup():
+    win, area, region = ui()
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.screen.screen_full_area(use_hide_panels=False)
+    win, area, region = ui()
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob, do_unlink=True)
+    for me in list(bpy.data.meshes):  # the startup Cube's mesh, now unused
+        bpy.data.meshes.remove(me)
+    r3 = area.spaces.active.region_3d
+    r3.view_perspective = 'PERSP'
+    r3.view_location = (3, 2, 0)
+    r3.view_distance = 16
+    r3.view_rotation = Euler((0.55, 0, 0.15)).to_quaternion()
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.wm.tool_set_by_id(name="shape_draw.tool")
+    s = bpy.context.scene.shape_draw
+    s.use_snap, s.snap_step, s.on_surface = True, 0.25, True
+    state["names"] = set()
+
+
+def outline_draw():
+    """P, three clicks and a drag (curve), close on the first point, type the height."""
+    a, b, c, d = px(-2, 0), px(0, 0), px(0.5, 1), px(-2, 1.5)
+    move(a)
+    key('P', a)
+    click(a)
+    click(b)
+    drag(c, px(1.0, 1.5))       # a smooth point at c, handle pulled out
+    click(d)
+    click(a)                    # back on the first point: closes, starts extruding
+    type_text("1", a)
+    key('RET', a)
+
+
+def outline_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("outline: one object made", len(new) == 1, [o.name for o in new])
+    d = sd.load_outline(ob) if ob else None
+    check("outline: 4 points, 1 curved", d is not None and len(d["points"]) == 4
+          and sum(q["smooth"] for q in d["points"]) == 1, d and [q["smooth"] for q in d["points"]])
+    check("outline: height 1 m", ob is not None and abs(ob.dimensions.z - 1.0) < 1e-3, ob and dims(ob))
+    check("outline: no modal left", not modal_ops(), modal_ops())
+
+
+def typed_lengths():
+    """Typed edge lengths: 2 right, 1 up, 2 left, close with Enter, height 0.5."""
+    a = px(-2, 3)
+    click(a)
+    move(px(0, 3))
+    type_text("2", px(0, 3))
+    key('RET', px(0, 3))
+    move(px(0, 5))
+    type_text("1", px(0, 5))
+    key('RET', px(0, 5))
+    move(px(-4, 4))
+    type_text("2", px(-4, 4))
+    key('RET', px(-4, 4))
+    key('RET', px(-4, 4))        # nothing typed: closes the outline
+    type_text(".5", px(-4, 4))
+    key('RET', px(-4, 4))
+
+
+def typed_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("typed: box 2 x 1 x 0.5", ob is not None and dims(ob) == [2.0, 1.0, 0.5], ob and dims(ob))
+    state["box"] = ob.name if ob else None
+
+
+def rect_square():
+    """R, Shift-drag: a square; then height typed."""
+    a = px(2, 3)
+    move(a)
+    key('R', a)
+    drag(a, px(3.5, 4.1), shift=True)
+    type_text(".75", a)
+    key('RET', a)
+
+
+def rect_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("rect: Shift gives a square", ob is not None and abs(ob.dimensions.x - ob.dimensions.y) < 1e-3
+          and ob.dimensions.x > 1.0, ob and dims(ob))
+    check("rect: nothing rotated by R", all(abs(v) < 1e-6 for o in bpy.data.objects for v in o.rotation_euler),
+          "")
+
+
+def circle_typed():
+    """C, click the centre, type the radius, Enter; type the height."""
+    c = px(5, 3.5)
+    move(c)
+    key('C', c)
+    click(c)
+    move(px(5.5, 3.5))
+    type_text(".5", c)
+    key('RET', c)
+    type_text(".25", c)
+    key('RET', c)
+
+
+def circle_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("circle: 1 x 1 x 0.25", ob is not None and dims(ob) == [1.0, 1.0, 0.25], ob and dims(ob))
+    d = sd.load_outline(ob) if ob else None
+    check("circle: 4 smooth points", d is not None and all(q["smooth"] for q in d["points"]), "")
+
+
+def make_block():
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(7, 0, 1))  # top face at z = 2
+    block = bpy.context.active_object
+    block.name = "Block"
+    state["names"] = {o.name for o in bpy.data.objects}
+    tool_props().attach = 'PARENT'
+    tool_props().output = 'MESH'
+    a = px(6.5, -0.5, 2)
+    move(a)
+    key('R', a)
+    drag(a, px(7.5, 0.5, 2))
+    type_text(".5", a)
+    key('RET', a)
+
+
+def parent_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("parent: drawn on the block's top", ob is not None and ob.parent is not None
+          and ob.parent.name == "Block", ob and (ob.parent.name if ob.parent else None))
+    bpy.context.view_layer.update()
+    zmin = min((ob.matrix_world @ Vector(c)).z for c in ob.bound_box) if ob else None
+    check("parent: sits on z = 2", zmin is not None and abs(zmin - 2.0) < 1e-3, zmin)
+    state["block_volume"] = volume(bpy.data.objects["Block"])
+    # now a cut: circle on the top, 0.5 deep
+    tool_props().attach = 'CUT'
+    c = px(7.0, -0.6, 2)
+    move(c)
+    key('C', c)
+    click(c)
+    move(px(7.25, -0.6, 2))
+    type_text(".25", c)
+    key('RET', c)
+    type_text(".5", c)
+    key('RET', c)
+
+
+def cut_check():
+    block = bpy.data.objects["Block"]
+    cuts = [m for m in block.modifiers if m.type == 'BOOLEAN']
+    check("cut: boolean on the block", len(cuts) == 1, [m.name for m in block.modifiers])
+    v = volume(block)
+    check("cut: volume went down", v < state["block_volume"] - 0.05, (state["block_volume"], v))
+    state["names"] = {o.name for o in bpy.data.objects}
+    # join: a small rectangle on the top, merged in
+    tool_props().attach = 'JOIN'
+    state["before_join"] = volume(block)
+    a = px(6.15, 0.6, 2)          # a free patch of the top: clear of the parented shape and the cut
+    move(a)
+    key('R', a)
+    drag(a, px(6.45, 0.9, 2))
+    type_text(".5", a)
+    key('RET', a)
+
+
+def join_check():
+    block = bpy.data.objects["Block"]
+    new = new_objects()
+    check("join: no new object left", not new, [o.name for o in new])
+    check("join: block grew", volume(block) > state["before_join"] + 0.05, (state["before_join"], volume(block)))
+    tool_props().attach = 'OFF'
+    tool_props().output = 'CURVE'
+    a = px(10, 3)
+    move(a)
+    key('R', a)
+    drag(a, px(11, 4))
+    type_text(".5", a)
+    key('RET', a)
+
+
+def curve_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("curve output: a curve object", ob is not None and ob.type == 'CURVE', ob and ob.type)
+    tool_props().output = 'MESH'
+    # Edit Outline on the typed box: select something else first, point at the box, press E
+    box = bpy.data.objects[state["box"]]
+    for o in bpy.context.selected_objects:
+        o.select_set(False)
+    bpy.context.view_layer.objects.active = ob
+    top = px(-1, 3.5, 0.5)
+    move(top)
+    key('E', top)
+
+
+def edit_open_check():
+    check("edit: E opens Edit Outline", modal_ops() == ['VIEW3D_OT_shape_draw_edit'], modal_ops())
+    check("edit: the box under the mouse", bpy.context.view_layer.objects.active.name == state["box"],
+          bpy.context.view_layer.objects.active.name)
+    box = bpy.data.objects[state["box"]]
+    d = sd.load_outline(box)
+    W = box.matrix_world
+    lp = lambda x, y: px(*(W @ Vector((x, y, d["base_z"])))[:])
+    # drag the corner at local (1, -0.5) out by 1 m; click the middle of the far edge to add a point
+    drag(lp(1, -0.5), lp(2, -0.5))
+    click(lp(0, 0.5))
+    key('V', lp(0, 0.5))          # make the new point a curve
+    move(lp(-1, -0.5))
+    key('X', lp(-1, -0.5))        # delete a corner
+    move(lp(0, 0))
+    key('H', lp(0, 0))
+    type_text("2", lp(0, 0))
+    key('RET', lp(0, 0))          # back to the outline
+    key('RET', lp(0, 0))          # keep
+
+
+def edit_check():
+    box = bpy.data.objects[state["box"]]
+    d = sd.load_outline(box)
+    pts = d["points"]
+    check("edit: closed again", not modal_ops(), modal_ops())
+    check("edit: 4 points (one added, one deleted)", len(pts) == 4, len(pts))
+    check("edit: one curve point", sum(q["smooth"] for q in pts) == 1, [q["smooth"] for q in pts])
+    check("edit: height 2", abs(box.dimensions.z - 2.0) < 1e-3, dims(box))
+    check("edit: dragged corner at x = 2", any(abs(q["co"][0] - 2.0) < 1e-3 for q in pts),
+          [q["co"] for q in pts])
+    state["edited_dims"] = dims(box)
+    # undo the whole edit in one step
+    c = px(0, 0)
+    key('Z', c, ctrl=True)
+
+
+def undo_check():
+    box = bpy.data.objects.get(state["box"])
+    check("edit: Ctrl+Z undoes the edit", box is not None and dims(box) == [2.0, 1.0, 0.5], box and dims(box))
+    # Esc leaves everything as it was
+    top = px(-1, 3.5, 0.5)
+    move(top)
+    key('E', top)
+
+
+def esc_step():
+    box = bpy.data.objects[state["box"]]
+    d = sd.load_outline(box)
+    W = box.matrix_world
+    lp = lambda x, y: px(*(W @ Vector((x, y, d["base_z"])))[:])
+    drag(lp(1, 0.5), lp(3, 1.5))
+    key('ESC', lp(3, 1.5))
+
+
+def esc_check():
+    box = bpy.data.objects[state["box"]]
+    check("edit: Esc puts it back", dims(box) == [2.0, 1.0, 0.5] and not modal_ops(), (dims(box), modal_ops()))
+    orphans = [me.name for me in bpy.data.meshes if me.users == 0 and not me.use_fake_user]
+    check("edit: no stray meshes", not orphans, orphans)
+    check("edit: no fake users left", not any(me.use_fake_user for me in bpy.data.meshes), "")
+    # E over the block edits its cut
+    top = px(6.2, -0.85, 2)       # bare block top, in front of everything else on it
+    win, area, region = ui()
+    r3 = area.spaces.active.region_3d
+    mouse = (top[0] - region.x, top[1] - region.y)
+    hit = bpy.context.scene.ray_cast(bpy.context.evaluated_depsgraph_get(),
+                                     view3d_utils.region_2d_to_origin_3d(region, r3, mouse),
+                                     view3d_utils.region_2d_to_vector_3d(region, r3, mouse))
+    state["cut_ray"] = (hit[0], hit[4].name if hit[4] else None, [m.name for m in bpy.data.objects["Block"].modifiers],
+                        [(o.name, "shape_draw" in o) for o in bpy.data.objects])
+    move(top)
+    key('E', top)
+
+
+def cut_edit_check():
+    # The cutter is hidden, so it isn't selected; while it's being edited it's shown.
+    cut = next(o for o in bpy.data.objects if o.name.startswith("Cut"))
+    check("cut edit: E on the block opens its cut", modal_ops() == ['VIEW3D_OT_shape_draw_edit']
+          and not cut.hide_get(), (modal_ops(), cut.hide_get(), state.get("cut_ray")))
+    key('ESC', px(0, 0))
+    state["cut_name"] = cut.name
+
+
+def cut_hidden_again():
+    cut = bpy.data.objects[state["cut_name"]]
+    check("cut edit: hidden again after Esc", cut.hide_get(), cut.hide_get())
+
+
+def preview_step():
+    """The extrude preview: start a rectangle and stop mid-extrude, then look at it."""
+    a = px(2, -2)
+    move(a)
+    key('R', a)
+    drag(a, px(4, -1))
+    for k in range(1, 6):
+        move((a[0], a[1] + 12 * k))
+
+
+def preview_check():
+    check("preview: extruding", modal_ops() == ['VIEW3D_OT_shape_draw'], modal_ops())
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ui_preview.png")
+    win, area, _r = ui()
+    with bpy.context.temp_override(window=win, area=area):
+        bpy.ops.screen.screenshot_area(filepath=path)
+    print("UI_SCREENSHOT", path)
+    key('ESC', px(0, 0))
+
+
+STEPS = [setup, outline_draw, outline_check, typed_lengths, typed_check, rect_square, rect_check,
+         circle_typed, circle_check, make_block, parent_check, cut_check, join_check, curve_check,
+         edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, preview_step,
+         preview_check]
+
+
+def tick():
+    try:
+        step = STEPS.pop(0)
+        step()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        failures.append("exception")
+        STEPS.clear()
+    if not STEPS:
+        print("UI_TEST_PASSED" if not failures else f"UI_TEST_FAILED {failures}")
+        bpy.ops.wm.quit_blender()
+        return None
+    return 0.6
+
+
+bpy.context.preferences.view.show_splash = False
+bpy.app.timers.register(tick, first_interval=2.0)

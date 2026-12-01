@@ -5,6 +5,7 @@
     python make.py build     check + test, then build dist/shape_draw-<version>.zip
     python make.py install   build, then install the zip into Blender (user_default repo)
     python make.py lint      ruff, if it's installed (the Blender reviewers run it)
+    python make.py uitest    real clicks, drags and keys in a Blender window (needs a display)
 
 Blender is found from $BLENDER, then PATH, then the usual install folders.
 """
@@ -107,6 +108,19 @@ def cmd_install():
     print("installed: restart Blender, or reinstall from Preferences > Get Extensions if it's open")
 
 
+def cmd_uitest():
+    """Opens a Blender window and drives every feature with simulated input events."""
+    out = run([find_blender(), "--factory-startup", "--enable-event-simulate",
+               "--window-geometry", "0", "0", "1600", "900",
+               "--python", os.path.join("tests", "ui_events_test.py")])
+    checks = [ln for ln in out.splitlines() if ln.startswith("UI_CHECK")]
+    for line in checks:
+        print(line)
+    if "UI_TEST_PASSED" not in out:
+        sys.exit(f"UI test failed: {sum('FAIL' in c for c in checks)} of {len(checks)} checks")
+    print(f"UI test passed: {len(checks)} checks")
+
+
 def cmd_lint():
     ruff = shutil.which("ruff")
     if not ruff:
@@ -115,7 +129,7 @@ def cmd_lint():
 
 
 COMMANDS = {"test": cmd_test, "check": cmd_check, "build": cmd_build,
-            "install": cmd_install, "lint": cmd_lint}
+            "install": cmd_install, "lint": cmd_lint, "uitest": cmd_uitest}
 
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:

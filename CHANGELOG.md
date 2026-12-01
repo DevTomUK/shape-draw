@@ -2,14 +2,24 @@
 
 ## 0.2.0
 
-- Edit Outline: reopen a shape's outline to move points, reshape curves, add or remove points,
-  switch points between corner and curve, and change the height. The object is rebuilt in place,
-  keeping its position, parent, modifiers and materials. E with the tool active, the tool header,
-  or the Object and right-click menus. With a cut target selected, it edits the newest cutter.
-- With the Draw Shape tool active, P / R / C now pick outline / rectangle / circle before the
-  first click too (they used to fall through to Blender's rotate and circle select).
-- E edits the shape under the mouse, not just the selected one (a click with the tool draws
-  rather than selects, so the selection was usually just the last shape drawn).
+**Edit Outline**
+- Point at a shape and press E (with the Draw Shape tool active) to bring its outline back.
+  Drag points and curve handles, click an edge to add a point, V or double-click to switch a
+  point between corner and curve, X to remove one, H to change the height. Enter keeps the
+  changes, Esc puts everything back.
+- The shape is rebuilt in place and keeps its position, parent, modifiers and materials.
+  Point at an object with a cut in it to edit the cut. Also in the tool header and the
+  Object and right-click menus.
+
+**A clearer extrude preview** (suggested in a review, thank you)
+- Only the shape you drew is filled. The top outline is a line, the corners rise as dotted
+  lines, and a dotted arrow shows which way and how far it's being pulled.
+- The height label and header use your scene's units.
+
+**Fixes**
+- P / R / C pick outline, rectangle or circle any time the tool is active, not only after the
+  first click (before, R and C fell through to rotate and circle select).
+- A first click with Ctrl (free placement) or Shift (square) already held now starts drawing.
 - Listing tags are now Modeling and Add Mesh.
 
 ## 0.1.0

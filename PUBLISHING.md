@@ -58,7 +58,7 @@ The README animation (`listing/demo.gif`, about 2.4 MB) is rebuilt with `python 
 
 1. Bump the version in **both** `blender_manifest.toml` (`version = "0.2.0"`) and `shape_draw.py` (`bl_info["version"] = (0, 2, 0)`).
 2. Add a `## 0.2.0` section to `CHANGELOG.md`.
-3. Run `python make.py build`. It refuses to build if the versions don't match, the changelog entry is missing, Blender's validator complains, or a test fails.
+3. Run `python make.py uitest` (opens Blender and clicks through every feature), then `python make.py build`. It refuses to build if the versions don't match, the changelog entry is missing, Blender's validator complains, or a test fails.
 4. Try the zip in Blender: Preferences > Get Extensions > ⌄ > Install from Disk.
 5. Commit, then tag and push: `git tag v0.2.0` and `git push --follow-tags`. CI re-runs the checks on Blender 4.2 and 5.2, then publishes a GitHub release with the zip and the changelog section.
 6. **extensions.blender.org**:
