@@ -68,7 +68,7 @@ The object is rebuilt in place and keeps its position, parent, modifiers and mat
 
 ### Curved surfaces
 
-Click a sphere, a cylinder or any curved surface and the shape wraps onto it, projected straight down like a stamp, with its top following the surface. **Wrap to Surface** (on by default, in the tool header and redo panel) turns it off; flat faces are left as they always were. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut).
+Click a sphere, a cylinder or any curved surface and the shape wraps onto it like a sticker, right round the curve, with its top following the surface. Every click stays where you click on the surface, and points snap to the object's vertices. **Wrap to Surface** (on by default, in the tool header and redo panel) turns it off; flat faces are left as they always were. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut).
 
 ![A star being pulled up on a ball, with a wrapped cog, a strip and a rounded hole](listing/previews_16x9/03-wrap-on-a-sphere.png)
 

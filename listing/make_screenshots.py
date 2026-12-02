@@ -126,7 +126,8 @@ class Overlay:
                         lmb_down=False, press_px=None, typed="", len_typed="", cur_height=0.0,
                         anchor_xy=(0, 0), height_zero=0.0, closing=False, attach='OFF', axis=None,
                         mode='OUTLINE', q_anchor=None, q_end=None, q_tip=None, q_square=False,
-                        snap_kind=None, cur_taper=1.0, cur_symmetric=False, wrapper=None, output='MESH',
+                        snap_kind=None, cur_taper=1.0, cur_symmetric=False, wrapper=None, smap=None, output='MESH',
+                        wrap_anchor=(0.0, 0.0),
                         ex_base=None, ex_normal=None)
         for k, v in {**defaults, **state}.items():
             setattr(s, k, v)
@@ -143,10 +144,8 @@ class Overlay:
         if s.stage != 'EXTRUDE' or s.plane is None:
             return
         s.ex_base, s.ex_normal = s._to_world(s.anchor_xy, s.plane), s.plane[1]
-        if s.wrapper is not None:
-            hit = s.wrapper.surface(s.ex_base, s.plane[1])
-            if hit is not None:
-                s.ex_base, s.ex_normal = hit
+        if s.smap is not None:
+            s.ex_base, s.ex_normal = s.smap.point(s.anchor_xy[0] - s.wrap_anchor[0], s.anchor_xy[1] - s.wrap_anchor[1])
 
     def hide(self):
         for h in self.handles:
@@ -288,6 +287,15 @@ def shot_library():
     view((2.6, -2.6, 0.3), 9.6, (0.95, 0, 0.42))
 
 
+def wrapped_on(ob, plane, anchor=(0.0, 0.0)):
+    """Overlay state for a preview wrapped onto `ob`, walked out from `anchor` on `plane`."""
+    o, n, x = plane
+    wrap = sd.make_wrap(ob)
+    y = n.cross(x)
+    smap = sd.SurfaceMap(wrap, o + x * anchor[0] + y * anchor[1], n, x)
+    return {"wrapper": wrap, "smap": smap, "wrap_anchor": anchor}
+
+
 def shot_wrap():
     """Shapes wrapped onto a ball, and a star being pulled up on it."""
     OVERLAY.hide()
@@ -298,15 +306,15 @@ def shot_wrap():
                 fillet=0.06))
     build(sd.circle_points((0, 0), 0.45), 0.35, origin=(0, -2.0, 0), normal=(0, -1, 0), xaxis=(1, 0, 0),
           target=b.name, attach='CUT', fillet=0.08)
-    paint(build(sd.box_shape('SLOT', (-0.9, -0.3), (0.9, 0.3), bpy.context.scene.shape_draw), 0.15,
-                origin=(1.414, -1.414, 0), normal=(0.7071, -0.7071, 0), xaxis=(0.7071, 0.7071, 0),
+    paint(build(sd.box_shape('SLOT', (-1.8, -0.3), (1.8, 0.3), bpy.context.scene.shape_draw), 0.15,
+                origin=(1.414, -1.414, 0), normal=(0.7071, -0.7071, 0), xaxis=(0, 0, 1),
                 target=b.name, attach='PARENT', bevel=0.02, free_only=True), (0.35, 0.75, 0.55))
     for ob in bpy.context.view_layer.objects:
         ob.select_set(False)
     top = (Vector((0, 0, 2.0)), Vector((0, 0, 1)), Vector((1, 0, 0)))
     star = sd.star_points((0, 0), 1.0, math.pi / 2 + 0.3, 5, 0.48)
     OVERLAY.show(pts=star, plane=top, stage='EXTRUDE', cur_height=0.35, anchor_xy=(0.0, 0.0),
-                 locked_target=b.name, wrapper=sd.make_wrap(b), mode='STAR')
+                 locked_target=b.name, mode='STAR', **wrapped_on(b, top))
     view((0.4, -0.3, 0.6), 7.2, (1.05, 0, 0.62))
 
 

@@ -425,4 +425,35 @@ rc2 = radii(cutter)
 print("WRAP_CUT_REBUILT", round(min(rc2), 4), round(max(rc2), 4))
 assert abs(max(rc2) - max(rc)) < 1e-3 and abs(min(rc2) - min(rc)) < 1e-3
 
+# wrapping walks over the surface: a big shape wraps right round the ball, past its equator
+for o in [o for o in bpy.data.objects if o.name != "Ball"]:
+    bpy.data.objects.remove(o, do_unlink=True)
+for m in list(ball.modifiers):
+    ball.modifiers.remove(m)
+bpy.context.view_layer.update()
+res, ob = run(sd.circle_points((0, 0), 3.5), 0.2, target="Ball", origin=(0, 0, 2.0))
+bpy.context.view_layer.update()
+r = radii(ob)
+zs = [(ob.matrix_world @ v.co).z for v, rv in zip(ob.data.vertices, r) if rv < 2.05]  # the base
+print("WRAP_ROUND", round(min(zs), 3), round(min(r), 3), round(max(r), 3))
+assert abs(min(zs) - 2.0 * math.cos(3.5 / 2.0)) < 0.03  # the rim is 3.5 along the surface: below the equator
+assert min(r) > 1.98 and max(r) < 2.21 and manifold(ob)
+# the walk keeps distances along the surface, and coords() finds its way back
+wrap = sd.make_wrap(ball)
+smap = sd.SurfaceMap(wrap, Vector((0, 0, 2.0)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+assert smap.ok and smap.curved()
+for du, dv in ((1.0, 0.0), (0.0, -2.5), (2.0, 1.5)):
+    pnt, nrm = smap.point(du, dv)
+    ang = math.acos(max(-1, min(1, pnt.z / pnt.length)))
+    assert abs(ang * 2.0 - math.hypot(du, dv)) < 0.02, (du, dv, ang * 2)
+    back = smap.coords(pnt)
+    assert math.hypot(back[0] - du, back[1] - dv) < 1e-3, (du, dv, back)
+# a flat face isn't curved: shapes on it stay flat, even hanging over its edge
+bpy.ops.mesh.primitive_cube_add(size=2, location=(10, 0, 0))
+cube = bpy.context.active_object
+cmap = sd.SurfaceMap(sd.make_wrap(cube), Vector((10, 0, 1)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+assert cmap.ok and not cmap.curved()
+res, ob = run(sd.rect_points((-1.5, -0.5), (1.5, 0.5)), 0.3, target=cube.name, origin=(10, 0, 1))
+assert len(ob.data.vertices) == 8 and sd.load_outline(ob)["wrap_target"] == ""
+
 print("ALL_OK")

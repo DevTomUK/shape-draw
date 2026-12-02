@@ -221,7 +221,7 @@ def capture():
         ball["ob"] = b
         b.select_set(False)
         settings.mode, settings.star_points, settings.star_inner = 'STAR', 5, 0.48
-        ms.OVERLAY.show(plane=BALL_TOP, mode='STAR', locked_target=b.name, wrapper=sd.make_wrap(b))
+        ms.OVERLAY.show(plane=BALL_TOP, mode='STAR', locked_target=b.name, **ms.wrapped_on(b, BALL_TOP))
         ms.view((0.0, -0.2, 1.45), 4.6, (0.78, 0, 0.35))
     add(start_phase5, 4)
     for f in range(1, 6):  # glide to the top of the ball

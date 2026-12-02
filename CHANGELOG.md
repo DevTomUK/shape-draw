@@ -3,9 +3,12 @@
 ## 0.3.0
 
 **Draw on curved surfaces** (suggested in a review, thank you)
-- Click a sphere, a cylinder or any curved surface and the shape wraps onto it, projected
-  straight down like a stamp. Its top follows the surface too, so a star on a ball is a star
-  shaped shell, not a flat plate. Works for every shape, for Join and Cut, and with Edit Outline.
+- Click a sphere, a cylinder or any curved surface and the shape wraps onto it like a sticker,
+  right round the curve: distances are measured along the surface, so a long strip curls round
+  a ball instead of sliding off its edge. Its top follows the surface too. Works for every
+  shape, for Join and Cut, and with Edit Outline.
+- Every click stays exactly where you click on the surface, and points snap to the object's
+  vertices.
 - On by default (Wrap to Surface in the tool header and redo panel, with a Wrap Detail setting).
   Flat faces are left exactly as before.
 

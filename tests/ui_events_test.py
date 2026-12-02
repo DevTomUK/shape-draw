@@ -595,6 +595,7 @@ def fillet_check():
 
 
 BALL = Vector((12, 6, 1.0))
+BALL2 = Vector((12, 2.5, 1.0))
 
 
 def ball_radii(ob):
@@ -652,10 +653,12 @@ def wrap_edit_drag():
     d = sd.load_outline(ob)
     W = ob.matrix_world
     check("wrap edit: E opened it", modal_ops() == ['VIEW3D_OT_shape_draw_edit'], modal_ops())
-    q = d["points"][0]["co"]
-    wrap = sd.make_wrap(bpy.data.objects["Ball"])
-    n = (W.to_3x3() @ Vector((0, 0, 1))).normalized()
-    on_ball = lambda x, y: px(*wrap.place(W @ Vector((x, y, 0)), n, 0.0))  # noqa: E731
+    front = min(range(len(d["points"])), key=lambda i: d["points"][i]["co"][1])  # facing the camera
+    state["star_i"] = front
+    q = d["points"][front]["co"]
+    smap = sd.map_for(sd.make_wrap(bpy.data.objects["Ball"]), W, d["wrap_anchor"])
+    ax, ay = d["wrap_anchor"]
+    on_ball = lambda x, y: px(*smap.place(x - ax, y - ay, 0.0))  # noqa: E731
     a = on_ball(q[0], q[1])
     b = on_ball(q[0] * 1.7, q[1] * 1.7)
     state["star_q"] = math.hypot(*q)
@@ -671,8 +674,48 @@ def wrap_edit_check():
     check("wrap edit: closed", not modal_ops(), modal_ops())
     check("wrap edit: still on the ball", d["wrap_target"] == "Ball" and abs(min(r) - 1.0) < 0.02
           and abs(max(r) - 1.2) < 0.02, (round(min(r), 3), round(max(r), 3)))
-    check("wrap edit: the point moved out", math.hypot(*d["points"][0]["co"]) > state["star_q"] + 0.2,
-          (state["star_q"], d["points"][0]["co"]))
+    moved = d["points"][state["star_i"]]["co"]
+    check("wrap edit: the point moved out", math.hypot(*moved) > state["star_q"] + 0.2, (state["star_q"], moved))
+
+
+def wrap_far():
+    """A hexagon from the top of the ball, sized by clicking right down on its side (on the
+    vertex at the front of its equator): the click locks onto that spot and the shape wraps
+    down to it instead of sliding off past the ball's edge."""
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, segments=48, ring_count=24, location=BALL2)
+    ball = bpy.context.active_object
+    ball.name = "Ball2"
+    for p in ball.data.polygons:
+        p.use_smooth = True
+    s = bpy.context.scene.shape_draw
+    s.mode, s.sides = 'POLYGON', 6
+    tool_props().fillet = 0.0
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def wrap_far_draw():
+    c = px(BALL2.x, BALL2.y, 2.0)
+    move(c)
+    click(c)
+    side = px(BALL2.x, BALL2.y - 1.0, 1.0)
+    move((side[0] + 3, side[1] + 2))
+    move((side[0] + 1, side[1] + 1))
+    click((side[0] + 1, side[1] + 1))
+    type_text(".1", c)
+    key('RET', c)
+
+
+def wrap_far_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    bpy.context.view_layer.update()
+    r = [(ob.matrix_world @ v.co - BALL2).length for v in ob.data.vertices] if ob else [0]
+    reach = math.dist(d["points"][0]["co"], d["wrap_anchor"]) if d else 0
+    check("wrap far: the shape stays on the ball all the way round", d is not None and d["wrap_target"] == "Ball2"
+          and min(r) > 0.98 and max(r) < 1.12, (round(min(r), 3), round(max(r), 3)))
+    check("wrap far: the click locked onto the equator vertex (a quarter of the way round)",
+          abs(reach - math.pi / 2) < 0.02, round(reach, 4))
 
 
 def fillet_draw():
@@ -730,7 +773,7 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check,
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
          switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
-         fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, fillet_draw,
+         fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, fillet_draw,
          fillet_check_base, preview_step,
          preview_check]
 

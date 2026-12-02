@@ -9,7 +9,7 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 
 - **Corners and curves in one outline**: click for a sharp corner, click and drag for a smooth curved point.
 - **A library of 22 shapes** (press Q): rectangles, rounded rectangles, slots, ellipses, triangles, polygons, stars, cogs, flowers, hearts, arrows, crosses, L, T and U profiles and more. The mouse wheel sets the sides, points or teeth while you size them.
-- **Draw on any surface, flat or curved**: click a face of another object and the shape starts on that face, with the face highlighted and a snap grid on it. On a sphere or any curved surface the shape wraps onto it like a stamp, top and all.
+- **Draw on any surface, flat or curved**: click a face of another object and the shape starts on that face, with the face highlighted and a snap grid on it. On a sphere or any curved surface the shape wraps right round it like a sticker, top and all, and snaps to its vertices.
 - **Base Fillet**: a rounded foot where the shape meets the surface, or a rounded edge on a hole.
 - **Precise when you need it**: snapping to the corners, edge middles and edges of the face you're drawing on, grid snapping, live edge lengths in your scene's units, typed edge lengths and heights, Shift for 15° angles, and edges that lock onto the grid axis when nearly lined up.
 - **Pull it up**: move the mouse to set the height, or type an exact number. B pulls both ways, and the wheel tapers the far end, all the way to a point for pyramids and cones.
