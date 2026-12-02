@@ -1,7 +1,7 @@
 <!-- Listing description. Paste into extensions.blender.org (Description) and Superhive (product page).
      Platform rules: only describe features in the published version, no Blender logo, no "Blender" in the name. -->
 
-**Draw the outline of a shape, curves and all, then pull it up into a solid. One tool, no plane-extrude-extrude.**
+**Draw the outline of a shape, curves and all, or pick one of 22 ready-made shapes, then pull it up into a solid on the ground, on a face or wrapped round a curved surface.**
 
 Shape Draw is a pen tool for modelling. Click out the outline you want, drag to make curved edges, close it, and move the mouse to give it height. You get a clean mesh with flat caps, crisp corners and smooth curved walls, ready to bevel.
 
@@ -9,7 +9,8 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 
 - **Corners and curves in one outline**: click for a sharp corner, click and drag for a smooth curved point.
 - **A library of 22 shapes** (press Q): rectangles, rounded rectangles, slots, ellipses, triangles, polygons, stars, cogs, flowers, hearts, arrows, crosses, L, T and U profiles and more. The mouse wheel sets the sides, points or teeth while you size them.
-- **Draw on any surface**: click a face of another object and the shape starts on that face. The face is highlighted and a snap grid appears on it.
+- **Draw on any surface, flat or curved**: click a face of another object and the shape starts on that face, with the face highlighted and a snap grid on it. On a sphere or any curved surface the shape wraps onto it like a stamp, top and all.
+- **Base Fillet**: a rounded foot where the shape meets the surface, or a rounded edge on a hole.
 - **Precise when you need it**: snapping to the corners, edge middles and edges of the face you're drawing on, grid snapping, live edge lengths in your scene's units, typed edge lengths and heights, Shift for 15° angles, and edges that lock onto the grid axis when nearly lined up.
 - **Pull it up**: move the mouse to set the height, or type an exact number. B pulls both ways, and the wheel tapers the far end, all the way to a point for pyramids and cones.
 - **Attach to what you drew on**: parent to the object, join into it, or cut into it with a live boolean you can still move.

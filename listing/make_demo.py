@@ -206,6 +206,69 @@ def capture():
             ms.view(VIEW_AT, VIEW_DIST - 0.8 * t, (0.92 - 0.12 * t, 0, 0.55 + 0.7 * t))
         add(fr, 14 if f == 24 else 0)
 
+    # Phase 5: a star on a ball. Size it from the centre, wheel up the points, pull it up:
+    # it wraps round the surface, with a rounded foot where it meets the ball.
+    RADIUS = 2.0
+    BALL_TOP = (Vector((0, 0, RADIUS)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+    ball = {}
+    settings = bpy.context.scene.shape_draw
+
+    def start_phase5():
+        ms.OVERLAY.hide()
+        cursor["xy"] = None
+        ms.clear_scene()
+        b = ms.ball("Ball", RADIUS, (0, 0, 0))
+        ball["ob"] = b
+        b.select_set(False)
+        settings.mode, settings.star_points, settings.star_inner = 'STAR', 5, 0.48
+        ms.OVERLAY.show(plane=BALL_TOP, mode='STAR', locked_target=b.name, wrapper=sd.make_wrap(b))
+        ms.view((0.0, -0.2, 1.45), 4.6, (0.78, 0, 0.35))
+    add(start_phase5, 4)
+    for f in range(1, 6):  # glide to the top of the ball
+        def fr(t=ease(f / 5)):
+            cursor.update(xy=lerp((-1.6, -1.4), (0.0, 0.0), t), plane=BALL_TOP, down=False)
+            state(hover=cursor["xy"], q_anchor=None, pts=[])
+        add(fr)
+    ang0 = math.pi / 2 + 0.35
+
+    def star_at(r, n):
+        return sd.star_points((0, 0), r, ang0, n, settings.star_inner)
+
+    for f in range(1, 11):  # drag out the size
+        def fr(t=ease(f / 10)):
+            r = 0.2 + 0.65 * t
+            tip = sd._polar((0, 0), r, ang0)
+            cursor.update(xy=tip, plane=BALL_TOP, down=True)
+            state(hover=None, q_anchor=(0.0, 0.0), q_end=tip, q_tip=tip, pts=star_at(r, 5))
+        add(fr)
+    for n in (6, 7):  # the wheel adds points
+        def fr(n=n):
+            settings.star_points = n
+            state(pts=star_at(0.85, n))
+        add(fr, 6)
+    pts7 = star_at(0.85, 7)
+    for f in range(1, 13):  # pull it up: wrapped preview
+        def fr(t=ease(f / 12)):
+            cursor.update(xy=(1.5, -1.3), plane=BALL_TOP, down=False)
+            state(stage='EXTRUDE', pts=[dict(q) for q in pts7], anchor_xy=(0.0, 0.0),
+                  cur_height=round(0.25 * t / 0.05) * 0.05, q_anchor=None)
+            ms.OVERLAY.place_arrow()
+        add(fr, 8 if f == 12 else 0)
+
+    def make_star():
+        ms.OVERLAY.hide()
+        cursor["xy"] = None
+        ob = ms.build(pts7, 0.25, origin=(0, 0, RADIUS), target=ball["ob"].name, attach="PARENT",
+                      bevel=0.025, fillet=0.06)
+        ms.paint(ob)
+        for o in bpy.context.view_layer.objects:
+            o.select_set(False)
+    add(make_star, 8)
+    for f in range(1, 21):  # turn round it
+        def fr(t=ease(f / 20)):
+            ms.view((0.0, -0.2, 1.45), 4.6 - 0.3 * t, (0.78 + 0.1 * t, 0, 0.35 + 0.9 * t))
+        add(fr, 16 if f == 20 else 0)
+
     # -- capture loop ----------------------------------------------------------
     if os.path.isdir(FRAMES):
         shutil.rmtree(FRAMES)
@@ -269,10 +332,11 @@ def assemble():
         imgs.append(im.resize((WIDTH, WIDTH // 2), Image.LANCZOS))
     # One palette for every frame (built from a strip of frames), so unchanged pixels stay
     # identical and Pillow only stores the changed region of each frame.
-    sample = Image.new("RGB", (WIDTH, (WIDTH // 2) * 4))
-    for k, idx in enumerate((len(imgs) // 5, len(imgs) // 2, int(len(imgs) * 0.7), len(imgs) - 1)):
+    picks = [int(len(imgs) * k / 8) for k in range(1, 8)] + [len(imgs) - 1]
+    sample = Image.new("RGB", (WIDTH, (WIDTH // 2) * len(picks)))
+    for k, idx in enumerate(picks):
         sample.paste(imgs[idx], (0, k * (WIDTH // 2)))
-    pal = sample.quantize(colors=128, method=Image.Quantize.MEDIANCUT)
+    pal = sample.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
     frames = [im.quantize(palette=pal, dither=Image.Dither.NONE) for im in imgs]
     base = 1000 // FPS
     durations = [base * (1 + holds.get(i, 0)) for i in range(len(frames))]

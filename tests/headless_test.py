@@ -9,7 +9,7 @@ import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -24,6 +24,7 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     f.bevel_free_only = free_only
     f.attach, f.target = attach, target
     f.taper, f.symmetric = taper, symmetric
+    f.wrap, f.wrap_detail, f.fillet, f.fillet_segments = wrap, 32, fillet, 4
     f.report = lambda lvl, msg: print("REPORT", lvl, msg)
     sd._point_dict = lambda p: {"co": p.co, "h_in": p.h_in, "h_out": p.h_out, "smooth": p.smooth}
     res = op_cls.execute(f, bpy.context)
@@ -363,5 +364,65 @@ f.d["taper"] = 0.5
 f._rebuild()
 print("EDIT_ROUNDED", len(f.pts), volume(ob))
 assert len(f.pts) == 8 and manifold(ob)
+
+# 0.3: base fillet
+res, ob = run(sq2, 1.0)
+plain = volume(ob)[0]
+res, ob = run(sq2, 1.0, fillet=0.25)
+v = volume(ob)
+print("FILLET", len(ob.data.vertices), v, plain)
+assert v[1] and manifold(ob) and v[0] > plain
+assert abs(v[0] - (plain + 4 * 2 * 0.25 * 0.25 * (1 - math.pi / 4))) < 0.02  # skirt round the 4 sides
+bpy.context.view_layer.update()
+xs = [(ob.matrix_world @ vt.co).x for vt in ob.data.vertices]
+assert abs(min(xs) - (-0.25)) < 1e-6  # the foot reaches out by the fillet radius
+res, ob = run(sd.circle_points((0, 0), 1.0), 1.0, fillet=0.2, taper=0.5)
+assert volume(ob)[1] and manifold(ob)
+dfl = sd.load_outline(ob)
+assert dfl["fillet"] == 0.2 and dfl["fillet_segments"] == 4
+
+# 0.3: wrapping onto a curved surface
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+bpy.ops.mesh.primitive_uv_sphere_add(radius=2.0, segments=64, ring_count=32, location=(0, 0, 0))
+ball = bpy.context.active_object
+ball.name = "Ball"
+for p in ball.data.polygons:
+    p.use_smooth = True
+bpy.context.view_layer.update()
+def radii(ob):
+    bpy.context.view_layer.update()
+    return [(ob.matrix_world @ v.co).length for v in ob.data.vertices]
+star = sd.star_points((0, 0), 1.0, math.pi / 2, 5, 0.5)
+res, ob = run(star, 0.3, target="Ball", origin=(0, 0, 2.0))
+r = radii(ob)
+dw = sd.load_outline(ob)
+print("WRAP", len(ob.data.vertices), round(min(r), 4), round(max(r), 4), dw["wrap_target"])
+assert dw["wrap_target"] == "Ball" and len(ob.data.vertices) > 40 and manifold(ob)
+assert abs(min(r) - 2.0) < 0.01 and abs(max(r) - 2.3) < 0.01  # base on the ball, top 0.3 above it
+assert volume(ob)[1]
+res, ob = run(star, 0.3, target="Ball", origin=(0, 0, 2.0), wrap=False)
+assert sd.load_outline(ob)["wrap_target"] == "" and min(radii(ob)) > 2.0 - 1e-6 and max(radii(ob)) > 2.31  # flat
+res, ob = run(sd.rect_points((-1, -1), (1, 1)), 0.25, target="Ball", origin=(0, 0, 2.0), fillet=0.1)
+assert manifold(ob) and volume(ob)[1] and abs(min(radii(ob)) - (2.0 - 0.025)) < 0.01  # foot sunk r/4
+# a flat face doesn't get the extra points
+bpy.ops.mesh.primitive_cube_add(size=2, location=(10, 0, 0))
+cube = bpy.context.active_object
+res, ob = run(inner, 0.5, target=cube.name, origin=(10, 0, 1))
+print("FLAT_FACE", len(ob.data.vertices), sd.load_outline(ob)["wrap_target"])
+assert len(ob.data.vertices) == 8 and sd.load_outline(ob)["wrap_target"] == ""
+# a cut into the ball, wrapped: the cutter starts just outside and the ball loses volume
+bv = volume(ball)[0]
+res, ob = run(sd.circle_points((0, 0), 0.6), 0.4, attach='CUT', target="Ball", origin=(0, 0, 2.0))
+cutter = sd.outline_owner(ball)
+rc = radii(cutter)
+print("WRAP_CUT", round(min(rc), 4), round(max(rc), 4), bv, volume(ball))
+assert max(rc) > 2.0 and min(rc) < 1.7 and volume(ball)[0] < bv - 0.1
+# re-editing a wrapped cut wraps onto the ball, not into its own hole
+dc = sd.load_outline(cutter)
+old = sd.rebuild_from_outline(cutter, dc)
+rc2 = radii(cutter)
+print("WRAP_CUT_REBUILT", round(min(rc2), 4), round(max(rc2), 4))
+assert abs(max(rc2) - max(rc)) < 1e-3 and abs(min(rc2) - min(rc)) < 1e-3
 
 print("ALL_OK")

@@ -2,6 +2,17 @@
 
 ## 0.3.0
 
+**Draw on curved surfaces** (suggested in a review, thank you)
+- Click a sphere, a cylinder or any curved surface and the shape wraps onto it, projected
+  straight down like a stamp. Its top follows the surface too, so a star on a ball is a star
+  shaped shell, not a flat plate. Works for every shape, for Join and Cut, and with Edit Outline.
+- On by default (Wrap to Surface in the tool header and redo panel, with a Wrap Detail setting).
+  Flat faces are left exactly as before.
+
+**Base Fillet**
+- A rounded foot where the shape meets the surface it was drawn on (tool header and redo panel).
+  On a cut it rounds the edge of the hole.
+
 **A shape library** (Q with the tool active, or the tool header)
 - 22 ready-made shapes besides the outline. Box shapes go corner to corner: rectangle, rounded
   rectangle, slot, ellipse, triangle, right triangle, diamond, parallelogram, trapezoid, cross,

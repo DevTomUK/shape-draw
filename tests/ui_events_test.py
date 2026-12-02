@@ -10,6 +10,7 @@ your own Blender. Every scenario queues its events in one timer tick and checks 
 in the next, since simulated events are handled between ticks. Prints one UI_CHECK line per
 check and UI_TEST_PASSED or UI_TEST_FAILED at the end.
 """
+import math
 import os
 import sys
 
@@ -593,6 +594,107 @@ def fillet_check():
     check("round corner: edit closed", not modal_ops(), modal_ops())
 
 
+BALL = Vector((12, 6, 1.0))
+
+
+def ball_radii(ob):
+    bpy.context.view_layer.update()
+    return [(ob.matrix_world @ v.co - BALL).length for v in ob.data.vertices]
+
+
+def wrap_setup():
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, segments=48, ring_count=24, location=BALL)
+    ball = bpy.context.active_object
+    ball.name = "Ball"
+    for p in ball.data.polygons:
+        p.use_smooth = True
+    s = bpy.context.scene.shape_draw
+    s.mode, s.star_points = 'STAR', 5
+    tp = tool_props()
+    tp.attach, tp.wrap, tp.fillet = 'OFF', True, 0.0
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def wrap_draw():
+    """A star on top of the ball: centre, size, height."""
+    c = px(12, 6, 2.0)
+    move(c)
+    click(c)
+    move(px(12, 6.4, 1.9))
+    click(px(12, 6.5, 1.85))
+    type_text(".2", c)
+    key('RET', c)
+
+
+def wrap_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    r = ball_radii(ob) if ob else [0]
+    check("wrap: star wrapped onto the ball", d is not None and d["wrap_target"] == "Ball", d and d["wrap_target"])
+    check("wrap: base on the surface, top 0.2 above", abs(min(r) - 1.0) < 0.02 and abs(max(r) - 1.2) < 0.02,
+          (round(min(r), 3), round(max(r), 3)))
+    state["star"] = ob.name if ob else None
+
+
+def wrap_edit():
+    """E on the star, drag its first point a little, Enter: it stays wrapped."""
+    ob = bpy.data.objects[state["star"]]
+    d = sd.load_outline(ob)
+    W = ob.matrix_world
+    top = px(*(W @ Vector((0, 0, 0.1))))
+    move(top)
+    key('E', top)
+
+
+def wrap_edit_drag():
+    ob = bpy.data.objects[state["star"]]
+    d = sd.load_outline(ob)
+    W = ob.matrix_world
+    check("wrap edit: E opened it", modal_ops() == ['VIEW3D_OT_shape_draw_edit'], modal_ops())
+    q = d["points"][0]["co"]
+    wrap = sd.make_wrap(bpy.data.objects["Ball"])
+    n = (W.to_3x3() @ Vector((0, 0, 1))).normalized()
+    on_ball = lambda x, y: px(*wrap.place(W @ Vector((x, y, 0)), n, 0.0))  # noqa: E731
+    a = on_ball(q[0], q[1])
+    b = on_ball(q[0] * 1.7, q[1] * 1.7)
+    state["star_q"] = math.hypot(*q)
+    move(a)
+    drag(a, b)
+    key('RET', b)
+
+
+def wrap_edit_check():
+    ob = bpy.data.objects[state["star"]]
+    d = sd.load_outline(ob)
+    r = ball_radii(ob)
+    check("wrap edit: closed", not modal_ops(), modal_ops())
+    check("wrap edit: still on the ball", d["wrap_target"] == "Ball" and abs(min(r) - 1.0) < 0.02
+          and abs(max(r) - 1.2) < 0.02, (round(min(r), 3), round(max(r), 3)))
+    check("wrap edit: the point moved out", math.hypot(*d["points"][0]["co"]) > state["star_q"] + 0.2,
+          (state["star_q"], d["points"][0]["co"]))
+
+
+def fillet_draw():
+    """Base Fillet 0.2 on a 1 x 1 rectangle on the ground: its foot is 0.4 wider."""
+    bpy.context.scene.shape_draw.mode = 'RECT'
+    tool_props().fillet = 0.2
+    state["names"] = {o.name for o in bpy.data.objects}
+    a = px(-6, 2)
+    move(a)
+    drag(a, px(-5, 3))
+    type_text(".5", a)
+    key('RET', a)
+
+
+def fillet_check_base():
+    new = new_objects()
+    ob = new[0] if new else None
+    tool_props().fillet = 0.0
+    check("base fillet: foot 0.4 wider, still 0.5 tall", ob is not None and dims(ob) == [1.4, 1.4, 0.5],
+          ob and dims(ob))
+
+
 def face_hover():
     """Hovering over the block's side with the tool highlights that face before any click."""
     move(px(8.0, 0.2, 1.0))
@@ -628,7 +730,8 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check,
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
          switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
-         fillet_check, preview_step,
+         fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, fillet_draw,
+         fillet_check_base, preview_step,
          preview_check]
 
 

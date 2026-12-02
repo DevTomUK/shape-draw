@@ -66,9 +66,17 @@ With the Draw Shape tool active, point at a shape and press **E** (or select it 
 
 The object is rebuilt in place and keeps its position, parent, modifiers and materials. Select an object with a cut in it to edit its newest cut. Shapes made before 0.2.0 don't have a stored outline.
 
+### Curved surfaces
+
+Click a sphere, a cylinder or any curved surface and the shape wraps onto it, projected straight down like a stamp, with its top following the surface. **Wrap to Surface** (on by default, in the tool header and redo panel) turns it off; flat faces are left as they always were. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut).
+
+![A star being pulled up on a ball, with a wrapped cog, a strip and a rounded hole](listing/previews_16x9/03-wrap-on-a-sphere.png)
+
 Click a face of another object to start the shape on that face. Then use **Attach** in the redo panel to parent the shape to that object, join it in, or cut it in with a live boolean.
 
-Tool settings (header or N panel): shape and its options, grid step and snapping, snapping to geometry, Lock to Axis, Draw on Surfaces.
+Tool settings (header or N panel): shape and its options, grid step and snapping, snapping to geometry, Lock to Axis, Draw on Surfaces, Wrap to Surface, Base Fillet.
+
+![Shapes from the library: a cog, star, pyramid, heart, slot with a fillet, cone, flower, arrow and a tapered rounded block](listing/previews_16x9/02-shape-library.png)
 
 ## Develop
 

@@ -10,6 +10,7 @@ Writes:
 Only the add-on's own overlay is drawn: there is no Blender logo in any shot.
 Your own Blender session and files aren't touched.
 """
+import math
 import os
 import sys
 from types import SimpleNamespace as NS
@@ -71,11 +72,12 @@ def clear_scene():
 
 
 def build(points, height, origin=(0, 0, 0), normal=(0, 0, 1), xaxis=(1, 0, 0), bevel=0.0,
-          free_only=True, attach='OFF', target=''):
+          free_only=True, attach='OFF', target='', taper=1.0, symmetric=False, wrap=True, fillet=0.0):
     """Run the operator's execute() as the redo panel would."""
     f = NS(points=[NS(**p) for p in points], plane_origin=origin, plane_normal=normal,
            plane_xaxis=xaxis, height=height, output='MESH', bevel=bevel, bevel_segments=3,
            bevel_free_only=free_only, resolution=24, attach=attach, target=target,
+           taper=taper, symmetric=symmetric, wrap=wrap, wrap_detail=40, fillet=fillet, fillet_segments=5,
            report=lambda lvl, msg: print("REPORT", lvl, msg))
     win, area, region = ui()
     with bpy.context.temp_override(window=win, area=area, region=region):
@@ -123,14 +125,28 @@ class Overlay:
                         locked_face=None, hover_target=None, locked_target="", stage='DRAW',
                         lmb_down=False, press_px=None, typed="", len_typed="", cur_height=0.0,
                         anchor_xy=(0, 0), height_zero=0.0, closing=False, attach='OFF', axis=None,
-                        mode='OUTLINE', q_anchor=None, q_end=None)
+                        mode='OUTLINE', q_anchor=None, q_end=None, q_tip=None, q_square=False,
+                        snap_kind=None, cur_taper=1.0, cur_symmetric=False, wrapper=None, output='MESH',
+                        ex_base=None, ex_normal=None)
         for k, v in {**defaults, **state}.items():
             setattr(s, k, v)
         if s.plane is not None and s.hover_plane is None:
             s.hover_plane = s.plane
+        self.place_arrow()
         add = bpy.types.SpaceView3D.draw_handler_add
         self.handles = [add(lambda: s._draw_3d_impl(bpy.context), (), 'WINDOW', 'POST_VIEW'),
                         add(lambda: s._draw_2d(bpy.context), (), 'WINDOW', 'POST_PIXEL')]
+
+    def place_arrow(self):
+        """Where the extrude arrow starts: the shape's middle, on the surface when wrapping."""
+        s = self.op
+        if s.stage != 'EXTRUDE' or s.plane is None:
+            return
+        s.ex_base, s.ex_normal = s._to_world(s.anchor_xy, s.plane), s.plane[1]
+        if s.wrapper is not None:
+            hit = s.wrapper.surface(s.ex_base, s.plane[1])
+            if hit is not None:
+                s.ex_base, s.ex_normal = hit
 
     def hide(self):
         for h in self.handles:
@@ -227,9 +243,92 @@ def shot_quick():
     view((1.5, 0.5, 0.6), 7.0, (0.95, 0, 0.4))
 
 
-SHOT_LIST = [("01-draw", shot_draw), ("02-on-a-face", shot_on_face), ("03-extrude", shot_extrude),
-             ("04-typed-length", shot_typed), ("05-results", shot_results),
-             ("06-quick-circle", shot_quick)]
+def material(name, rgb):
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mat.diffuse_color = (*rgb, 1.0)
+    return mat
+
+
+def ball(name, radius, loc):
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=radius, segments=96, ring_count=48, location=loc)
+    ob = bpy.context.active_object
+    ob.name = name
+    for p in ob.data.polygons:
+        p.use_smooth = True
+    ob.active_material = material("Ball", (0.32, 0.42, 0.55))
+    return ob
+
+
+def paint(ob, rgb=(0.85, 0.55, 0.25)):
+    ob.active_material = material("Shape" + "".join(str(round(c * 9)) for c in rgb), rgb)
+    return ob
+
+
+def shot_library():
+    """A spread of finished library shapes: cog, star, pyramid, heart, slot, cone, flower, arrow..."""
+    OVERLAY.hide()
+    clear_scene()
+    s = bpy.context.scene.shape_draw
+    up = math.pi / 2
+    items = [
+        (sd.gear_points((0, 0), 1.0, up, 14, 0.2), 0.5, {}),
+        (sd.star_points((2.6, 0), 1.0, up, 5, 0.45), 0.4, {}),
+        (sd.polygon_points((5.2, 0), 0.95, up, 6), 0.9, {"taper": 0.0}),
+        (sd.box_shape('HEART', (-1, -3.4), (1, -1.6), s), 0.45, {}),
+        (sd.box_shape('SLOT', (1.6, -3.1), (3.6, -1.9), s), 0.35, {"fillet": 0.15}),
+        (sd.circle_points((5.2, -2.5), 0.9), 1.4, {"taper": 0.0}),
+        (sd.flower_points((0, -5.2), 1.0, up, 6, 0.35), 0.35, {}),
+        (sd.arrow_points((1.6, -5.2), (3.7, -5.2), 0.4), 0.3, {}),
+        (sd.box_shape('ROUNDED', (4.3, -6.0), (6.1, -4.4), s), 0.5, {"taper": 0.6}),
+    ]
+    for pts, h, kw in items:
+        paint(build(pts, h, bevel=0.03, free_only=False, **kw))
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    view((2.6, -2.6, 0.3), 9.6, (0.95, 0, 0.42))
+
+
+def shot_wrap():
+    """Shapes wrapped onto a ball, and a star being pulled up on it."""
+    OVERLAY.hide()
+    clear_scene()
+    b = ball("Ball", 2.0, (0, 0, 0))
+    paint(build(sd.gear_points((0, 0), 0.75, math.pi / 2, 12, 0.22), 0.18, origin=(2.0, 0, 0),
+                normal=(1, 0, 0), xaxis=(0, 1, 0), bevel=0.02, free_only=True, target=b.name, attach='PARENT',
+                fillet=0.06))
+    build(sd.circle_points((0, 0), 0.45), 0.35, origin=(0, -2.0, 0), normal=(0, -1, 0), xaxis=(1, 0, 0),
+          target=b.name, attach='CUT', fillet=0.08)
+    paint(build(sd.box_shape('SLOT', (-0.9, -0.3), (0.9, 0.3), bpy.context.scene.shape_draw), 0.15,
+                origin=(1.414, -1.414, 0), normal=(0.7071, -0.7071, 0), xaxis=(0.7071, 0.7071, 0),
+                target=b.name, attach='PARENT', bevel=0.02, free_only=True), (0.35, 0.75, 0.55))
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    top = (Vector((0, 0, 2.0)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+    star = sd.star_points((0, 0), 1.0, math.pi / 2 + 0.3, 5, 0.48)
+    OVERLAY.show(pts=star, plane=top, stage='EXTRUDE', cur_height=0.35, anchor_xy=(0.0, 0.0),
+                 locked_target=b.name, wrapper=sd.make_wrap(b), mode='STAR')
+    view((0.4, -0.3, 0.6), 7.2, (1.05, 0, 0.62))
+
+
+def shot_cog():
+    """Sizing a cog: the wheel sets the teeth, the label says how many."""
+    OVERLAY.hide()
+    clear_scene()
+    box("Plate", (5, 4, 0.4), (0.0, 0.0, 0.2))
+    top = (Vector((0, 0, 0.4)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+    face = [Vector(v) for v in ((-2.5, -2, 0.4), (2.5, -2, 0.4), (2.5, 2, 0.4), (-2.5, 2, 0.4))]
+    s = bpy.context.scene.shape_draw
+    s.mode, s.teeth, s.tooth_depth = 'GEAR', 16, 0.2
+    ang = math.radians(30)
+    OVERLAY.show(mode='GEAR', plane=top, locked_face=face, locked_target="Plate",
+                 q_anchor=(0.0, 0.0), q_end=(1.3, 0.75), q_tip=sd._polar((0, 0), 1.5, ang),
+                 pts=sd.gear_points((0, 0), 1.5, ang, 16, 0.2))
+    view((0.2, 0.0, 0.3), 6.8, (0.9, 0, 0.35))
+
+
+SHOT_LIST = [("01-draw", shot_draw), ("02-shape-library", shot_library), ("03-wrap-on-a-sphere", shot_wrap),
+             ("04-cog", shot_cog), ("05-on-a-face", shot_on_face), ("06-extrude", shot_extrude),
+             ("07-typed-length", shot_typed), ("08-results", shot_results)]
 
 
 def setup_ui():
@@ -251,6 +350,7 @@ def setup_ui():
     with bpy.context.temp_override(window=win, area=area, region=region):
         bpy.ops.screen.screen_full_area(use_hide_panels=False)
         bpy.ops.wm.tool_set_by_id(name="shape_draw.tool")
+    sd._RUNNING[0] = True  # the staged overlay stands in for the tool: no live hover preview too
 
 
 def run():
@@ -276,7 +376,7 @@ def run():
             crop_save(raw, os.path.join(SHOTS, f"{name}.png"), 2.0, 1920)
             # 16:9 copies for extensions.blender.org, which shows previews at that ratio
             crop_save(raw, os.path.join(PREVIEWS, f"{name}.png"), 16 / 9, 1920)
-            if name == "05-results":  # featured images come from the finished model
+            if name == "02-shape-library":  # featured images: what the shapes look like built
                 crop_save(raw, os.path.join(HERE, "featured.png"), 16 / 9, 1920)
                 crop_save(raw, os.path.join(HERE, "featured.jpg"), 2.0, 1920, 'JPEG')
             os.remove(raw)

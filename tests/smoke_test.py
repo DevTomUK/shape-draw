@@ -118,10 +118,29 @@ huge = sd.fillet_points(sq4, 50)  # capped at half of each edge: a circle
 assert len(huge) == 4 and abs(area_of(huge) - math.pi) < 1e-2
 assert sd.fillet_corner(c((0, 0)), c((1, 0)), c((2, 0)), 1) == [c((1, 0))]
 # extrude rings
-assert sd.extrude_rings(2) == [(0.0, 1.0), (2, 1.0)]
-assert sd.extrude_rings(-2, 0.5) == [(0.0, 1.0), (-2, 0.5)]
-assert sd.extrude_rings(2, 1.0, True) == [(-2, 1.0), (2, 1.0)]
-assert sd.extrude_rings(-2, 0.0, True) == [(-2, 0.0), (0.0, 1.0), (2, 0.0)]
+assert sd.extrude_rings(2) == [(0.0, 1.0, 0.0), (2, 1.0, 0.0)]
+assert sd.extrude_rings(-2, 0.5) == [(0.0, 1.0, 0.0), (-2, 0.5, 0.0)]
+assert sd.extrude_rings(2, 1.0, True) == [(-2, 1.0, 0.0), (2, 1.0, 0.0)]
+assert sd.extrude_rings(-2, 0.0, True) == [(-2, 0.0, 0.0), (0.0, 1.0, 0.0), (2, 0.0, 0.0)]
+# base fillet: a quarter-round skirt from (offset r, z 0) up to (0, r), then the wall
+fr = sd.extrude_rings(2, 1.0, False, 0.5, 4)
+assert len(fr) == 6 and fr[0] == (0.0, 1.0, 0.5) and abs(fr[4][0] - 0.5) < 1e-9 and abs(fr[4][2]) < 1e-9
+assert all(abs(math.hypot(0.5 - off, 0.5 - z) - 0.5) < 1e-9 for z, _sc, off in fr[:5])  # on the arc
+cr = sd.extrude_rings(-1, 1.0, False, 0.25, 2)  # a cut: the skirt goes down, rounding the hole's edge
+assert cr[0] == (0.0, 1.0, 0.25) and cr[2][0] < 0 and cr[-1] == (-1, 1.0, 0.0)
+assert sd.extrude_rings(0.1, 1.0, False, 5.0)[-2][0] <= 0.1  # never taller than the shape
+assert len(sd.extrude_rings(1, 1.0, True, 0.5)) == 2       # both ways: no surface to fillet
+# wrapping helpers
+sq_s = [((0, 0), True, False), ((4, 0), True, False), ((4, 4), True, False), ((0, 4), True, False)]
+rs = sd.resample_ring(sq_s, 1.0)
+assert len(rs) == 16 and sum(1 for q in rs if not q[2]) == 4
+mit = sd.ring_miters([(0, 0), (1, 0), (1, 1), (0, 1)])
+assert all(abs(abs(mx) - 1) < 1e-9 and abs(abs(my) - 1) < 1e-9 for mx, my in mit) and mit[0] == (-1.0, -1.0)
+assert sd.point_in_poly((0.5, 0.5), [(0, 0), (1, 0), (1, 1), (0, 1)])
+assert not sd.point_in_poly((1.5, 0.5), [(0, 0), (1, 0), (1, 1), (0, 1)])
+fp = sd.fill_points([(0, 0), (4, 0), (4, 4), (0, 4)], 1.0)
+assert sorted(fp) == [(x, y) for x in (1.0, 2.0, 3.0) for y in (1.0, 2.0, 3.0)], fp
+assert sd.fill_points([(0, 0), (4, 0), (4, 4), (0, 4)], 0) == []
 # option keys
 ev = lambda t, shift=False, value='PRESS': types.SimpleNamespace(type=t, shift=shift, value=value)
 assert sd.option_key(ev('WHEELUPMOUSE')) == ('COUNT', 1)
