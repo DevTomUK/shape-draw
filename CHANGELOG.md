@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1
+
+Fixes from a review (thank you):
+
+- Typed numbers now use your scene's length unit everywhere. In a millimetre scene, typing 1
+  for an edge, a circle's radius or a height means 1 mm (edges and radii were read as metres
+  before). What you type shows its unit, for example "1 mm".
+- With the Draw Shape tool active, the snap grid, face highlight and snap point now show as
+  soon as you hover, before the first click, the same as starting it from the Add menu.
+
 ## 0.2.0
 
 **Edit Outline**

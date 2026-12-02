@@ -139,6 +139,18 @@ def setup():
     state["names"] = set()
 
 
+def hover_preview():
+    """Before any click: just moving over the viewport with the tool shows the grid and snap point."""
+    move(px(-1, -1))
+    move(px(-1.1, -1.05))
+
+
+def hover_check():
+    check("hover: snap point before the first click", sd._IDLE.hover is not None
+          and sd._IDLE.hover_plane is not None, sd._IDLE.hover)
+    check("hover: nothing running yet", not modal_ops(), modal_ops())
+
+
 def outline_draw():
     """P, three clicks and a drag (curve), close on the first point, type the height."""
     a, b, c, d = px(-2, 0), px(0, 0), px(0.5, 1), px(-2, 1.5)
@@ -403,6 +415,41 @@ def cut_hidden_again():
     check("cut edit: hidden again after Esc", cut.hide_get(), cut.hide_get())
 
 
+def units_mm():
+    """The reviewer's setup: a millimetre scene at unit scale 0.001. Typed 5 is 5 mm, 3 is 3 mm."""
+    us = bpy.context.scene.unit_settings
+    us.system, us.length_unit, us.scale_length = 'METRIC', 'MILLIMETERS', 0.001
+    state["names"] = {o.name for o in bpy.data.objects}
+    c = px(2, 6)
+    move(c)
+    key('C', c)
+    click(c)
+    move(px(2.5, 6))
+    type_text("5", c)
+    key('RET', c)
+    type_text("3", c)
+    key('RET', c)
+
+
+def units_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("units: mm scene, radius 5 and height 3 typed", ob is not None and dims(ob) == [10.0, 10.0, 3.0],
+          ob and dims(ob))
+    us = bpy.context.scene.unit_settings
+    us.system, us.length_unit, us.scale_length = 'METRIC', 'ADAPTIVE', 1.0
+
+
+def face_hover():
+    """Hovering over the block's side with the tool highlights that face before any click."""
+    move(px(8.0, 0.2, 1.0))
+    move(px(8.0, 0.0, 1.0))
+
+
+def face_hover_check():
+    check("hover: face highlighted before the first click", sd._IDLE.hover_face is not None, sd._IDLE.hover_face)
+
+
 def preview_step():
     """The extrude preview: start a rectangle and stop mid-extrude, then look at it."""
     a = px(2, -2)
@@ -423,9 +470,9 @@ def preview_check():
     key('ESC', px(0, 0))
 
 
-STEPS = [setup, outline_draw, outline_check, typed_lengths, typed_check, rect_square, rect_check,
+STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_lengths, typed_check, rect_square, rect_check,
          circle_typed, circle_check, make_block, parent_check, cut_check, join_check, curve_check,
-         edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, preview_step,
+         edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check, preview_step,
          preview_check]
 
 

@@ -251,4 +251,28 @@ dcv = sd.load_outline(ob)
 print("CURVE_STORED", dcv["output"], dcv["base_z"])
 assert dcv["output"] == 'CURVE' and abs(dcv["base_z"] + 0.4) < 1e-9
 
+# Typed numbers are read in the scene's display unit
+us = bpy.context.scene.unit_settings
+def parsed(system, unit, scale, text):
+    us.system, us.length_unit, us.scale_length = system, unit, scale
+    return round(sd.parse_length(bpy.context, text), 6)
+cases = {
+    ("METRIC", 'METERS', 1.0, "1.5"): 1.5,
+    ("METRIC", 'MILLIMETERS', 0.001, "1"): 1.0,        # the reviewer's setup: 1 means 1 mm = 1 unit
+    ("METRIC", 'MILLIMETERS', 1.0, "1"): 0.001,
+    ("METRIC", 'CENTIMETERS', 1.0, "25"): 0.25,
+    ("METRIC", 'ADAPTIVE', 1.0, "2"): 2.0,
+    ("IMPERIAL", 'INCHES', 1.0, "12"): 0.3048,
+    ("NONE", 'ADAPTIVE', 1.0, "3"): 3.0,
+    ("METRIC", 'MILLIMETERS', 0.001, "-2"): -2.0,
+}
+for (system, unit, scale, text), want in cases.items():
+    got = parsed(system, unit, scale, text)
+    print("UNITS", system, unit, scale, text, got)
+    assert abs(got - want) < 1e-4, (system, unit, scale, text, got, want)
+us.system, us.length_unit, us.scale_length = 'METRIC', 'MILLIMETERS', 0.001
+assert sd.typed_label(bpy.context, "1") == "1 mm_"
+us.system, us.length_unit, us.scale_length = 'METRIC', 'ADAPTIVE', 1.0
+assert sd.parse_length(bpy.context, "x") is None
+
 print("ALL_OK")

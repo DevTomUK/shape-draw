@@ -37,7 +37,7 @@ Edit Outline (E over a shape with the tool active, the tool header, or the Objec
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 2, 0),
+    "version": (0, 2, 1),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -557,8 +557,33 @@ def format_length(context, value):
     return f"{value:.3f}".rstrip("0").rstrip(".")
 
 
+# Scene length unit -> the suffix Blender's unit parser reads (Adaptive: the system's base unit)
+UNIT_SUFFIX = {
+    'KILOMETERS': "km", 'METERS': "m", 'CENTIMETERS': "cm", 'MILLIMETERS': "mm", 'MICROMETERS': "um",
+    'MILES': "mi", 'FEET': "'", 'INCHES': '"', 'THOU': "thou",
+}
+UNIT_LABEL = dict(UNIT_SUFFIX, MICROMETERS="µm", FEET="ft", INCHES="in")
+
+
+def typed_unit(context):
+    """The unit a bare typed number is read in, for labels ('' when the scene has no units)."""
+    us = context.scene.unit_settings
+    if us.system == 'NONE':
+        return ""
+    if us.length_unit in UNIT_LABEL:
+        return UNIT_LABEL[us.length_unit]
+    return "m" if us.system == 'METRIC' else "ft"
+
+
+def typed_label(context, text):
+    """What's being typed, with its unit: '1.5 mm_'."""
+    unit = typed_unit(context)
+    return f"{text} {unit}_" if unit else f"{text}_"
+
+
 def parse_length(context, text):
-    """Typed number in the scene's unit (metres, or feet for imperial). None if not a number."""
+    """A typed number in Blender units, read in the scene's display length unit
+    (so 1 means 1 mm in a millimetre scene, like Blender's own fields). None if not a number."""
     us = context.scene.unit_settings
     try:
         value = float(text)
@@ -566,7 +591,7 @@ def parse_length(context, text):
         return None
     if us.system != 'NONE':
         try:
-            value = bpy.utils.units.to_value(us.system, 'LENGTH', text)
+            value = bpy.utils.units.to_value(us.system, 'LENGTH', text + UNIT_SUFFIX.get(us.length_unit, ""))
         except Exception:
             pass
     return value / (us.scale_length or 1.0)
@@ -963,7 +988,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     def _set_len_typed(self, context, event, text):
         self.len_typed = text
         if text:
-            context.area.header_text_set(f"Edge length: {text}")
+            context.area.header_text_set(f"Edge length: {typed_label(context, text)[:-1]}")
             context.workspace.status_text_set(LENGTH_HINT)
         else:
             context.area.header_text_set(None)
@@ -1072,11 +1097,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         elif v == 'PRESS' and t in NUM_KEYS and self.mode == 'CIRCLE' and self.q_anchor is not None:
             if not (NUM_KEYS[t] == '.' and '.' in self.len_typed):
                 self.len_typed += NUM_KEYS[t]
-                context.area.header_text_set(f"Radius: {self.len_typed}")
+                context.area.header_text_set(f"Radius: {typed_label(context, self.len_typed)[:-1]}")
                 self._quick_update(context, event)
         elif v == 'PRESS' and t == 'BACK_SPACE' and self.len_typed:
             self.len_typed = self.len_typed[:-1]
-            context.area.header_text_set(f"Radius: {self.len_typed}" if self.len_typed else None)
+            context.area.header_text_set(f"Radius: {typed_label(context, self.len_typed)[:-1]}"
+                                         if self.len_typed else None)
             self._quick_update(context, event)
         elif v == 'PRESS' and (t == 'BACK_SPACE' or (t == 'Z' and event.ctrl)):
             self._reset_shape(context)
@@ -1108,9 +1134,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     def _update_height(self, context, event):
         if self.typed:
-            try:
-                h = float(self.typed)
-            except ValueError:
+            h = parse_length(context, self.typed)
+            if h is None:
                 return
         else:
             mouse = (event.mouse_region_x, event.mouse_region_y)
@@ -1146,6 +1171,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.closing = False
         self.axis = None
         self.mode = self._settings(context).mode
+        _RUNNING[0] = True
+        _IDLE.clear()
         self.q_anchor = None
         self.q_end = None
 
@@ -1167,6 +1194,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def _cleanup(self, context):
+        _RUNNING[0] = False
         if getattr(self, "_h3d", None):
             bpy.types.SpaceView3D.draw_handler_remove(self._h3d, 'WINDOW')
             self._h3d = None
@@ -1325,7 +1353,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self._update_height(context, event)
 
         if self.stage == 'EXTRUDE':
-            shown = self.typed if self.typed else format_length(context, self.cur_height)
+            shown = typed_label(context, self.typed)[:-1] if self.typed else format_length(context, self.cur_height)
             context.area.header_text_set(f"Height: {shown}")
         return {'RUNNING_MODAL'}
 
@@ -1530,7 +1558,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                     size, col = 12, (1.0, 0.85, 0.6, 0.9)
                 text = format_length(context, length)
                 if live and j == len(pts) - 1 and getattr(self, "len_typed", ""):
-                    text = self.len_typed + "_"
+                    text = typed_label(context, self.len_typed)
                     col = (1.0, 0.85, 0.3, 1.0)
                 blf.size(font, size)
                 w, h = blf.dimensions(font, text)
@@ -1548,7 +1576,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if px is None:
             return
         r = math.dist(a, b)
-        text = f"r {self.len_typed}_" if self.len_typed else f"r {format_length(context, r)}"
+        text = f"r {typed_label(context, self.len_typed)}" if self.len_typed else f"r {format_length(context, r)}"
         font = 0
         blf.enable(font, blf.SHADOW)
         blf.shadow(font, 3, 0, 0, 0, 0.9)
@@ -1585,7 +1613,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 sh.uniform_float("color", COL_ARROW)
                 batch_for_shader(sh, 'TRIS', {"pos": [(v.x, v.y) for v in head]}).draw(sh)
                 gpu.state.blend_set('NONE')
-            text = self.typed + "_" if self.typed else format_length(context, self.cur_height)
+            text = typed_label(context, self.typed) if self.typed else format_length(context, self.cur_height)
             font = 0
             blf.size(font, 16)
             w, h = blf.dimensions(font, text)
@@ -1615,6 +1643,81 @@ class VIEW3D_OT_shape_draw_mode(bpy.types.Operator):
         for area in context.screen.areas:
             area.tag_redraw()
         return {'FINISHED'}
+
+
+_RUNNING = [False]  # a Shape Draw modal is drawing its own overlay
+
+
+class _IdleHover:
+    """What the tool shows before the first click: the drawing operator only starts on a
+    click, so this borrows its picking and overlay code to show the same grid, face
+    highlight and snap point while the mouse just moves over the viewport."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.area = 0
+        self.pts, self.plane, self.hover, self.hover_plane = [], None, None, None
+        self.hover_face, self.locked_face, self.hover_target = None, None, None
+        self.stage, self.mode, self.axis = 'DRAW', 'OUTLINE', None
+
+
+for _name in ("_settings", "_ray", "_pick_plane", "_face_coords", "_make_plane", "_to_local",
+              "_to_world", "_mouse_local", "_hover_point", "_draw_grid", "_draw_face_highlight"):
+    setattr(_IdleHover, _name, VIEW3D_OT_shape_draw.__dict__[_name])
+
+_IDLE = _IdleHover()
+
+
+class VIEW3D_OT_shape_draw_hover(bpy.types.Operator):
+    """Track the mouse for the Draw Shape tool's preview before the first click"""
+    bl_idname = "view3d.shape_draw_hover"
+    bl_label = "Draw Shape: Hover"
+    bl_options = {'INTERNAL'}
+
+    def invoke(self, context, event):
+        if _RUNNING[0] or context.region is None or context.region.type != 'WINDOW':
+            return {'PASS_THROUGH'}
+        _IDLE.mode = context.scene.shape_draw.mode
+        _IDLE.area = context.area.as_pointer()
+        try:
+            _IDLE.hover, _IDLE.hover_plane = _IDLE._hover_point(context, event)
+        except Exception as exc:  # never get in the way of the viewport
+            print("Shape Draw hover error:", exc)
+            _IDLE.clear()
+        context.area.tag_redraw()
+        return {'PASS_THROUGH'}
+
+
+def _draw_idle():
+    """Viewport overlay for the hover preview (only with the Draw Shape tool, before a click)."""
+    context = bpy.context
+    if _RUNNING[0] or context.area is None or context.area.as_pointer() != _IDLE.area:
+        return
+    if _IDLE.hover_plane is None or context.mode != 'OBJECT':
+        return
+    try:
+        tool = context.workspace.tools.from_space_view3d_mode('OBJECT', create=False)
+    except Exception:
+        tool = None
+    if tool is None or tool.idname != ShapeDrawTool.bl_idname:
+        return
+    gpu.state.blend_set('ALPHA')
+    gpu.state.depth_test_set('NONE')
+    try:
+        _IDLE._draw_grid(context)
+        _IDLE._draw_face_highlight()
+        if _IDLE.hover is not None:
+            _draw_points([_IDLE._to_world(_IDLE.hover, _IDLE.hover_plane)], COL_LINE, 7.0)
+    except Exception as exc:
+        print("Shape Draw hover overlay error:", exc)
+    finally:
+        gpu.state.blend_set('NONE')
+        gpu.state.depth_test_set('LESS_EQUAL')
+
+
+_IDLE_HANDLE = [None]
 
 
 EDIT_HINT = ("Drag: move point / handle   Click edge: add point   V / double-click: corner or curve   "
@@ -1764,6 +1867,7 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
         # The shape under the mouse first: with the Draw Shape tool active a click draws
         # instead of selecting, so "the selected shape" is often just the last one drawn.
         self.ob = self._shape_under_mouse(context, event) or outline_owner(context.active_object)
+        _IDLE.clear()
         self.d = load_outline(self.ob)
         if self.d is None or not outline_ok(self.d["points"]):
             self.report({'WARNING'}, "No shape to edit here: point at a shape drawn with Shape Draw 0.2+, "
@@ -1791,11 +1895,13 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
         self._h3d = bpy.types.SpaceView3D.draw_handler_add(self._draw_3d, (context,), 'WINDOW', 'POST_VIEW')
         self._h2d = bpy.types.SpaceView3D.draw_handler_add(self._draw_2d, (context,), 'WINDOW', 'POST_PIXEL')
         context.window_manager.modal_handler_add(self)
+        _RUNNING[0] = True
         context.workspace.status_text_set(EDIT_HINT)
         context.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
     def _end(self, context, keep):
+        _RUNNING[0] = False
         bpy.types.SpaceView3D.draw_handler_remove(self._h3d, 'WINDOW')
         bpy.types.SpaceView3D.draw_handler_remove(self._h2d, 'WINDOW')
         context.workspace.status_text_set(None)
@@ -1879,7 +1985,8 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
                 h = parse_length(context, self.typed)
                 if h is not None:
                     self._set_height(h if self.h_start >= 0 else -h)
-            shown = self.typed if self.typed else format_length(context, abs(self.d["height"]))
+            shown = typed_label(context, self.typed)[:-1] if self.typed else \
+                format_length(context, abs(self.d["height"]))
             context.area.header_text_set(f"Height: {shown}")
             if t != 'MOUSEMOVE':
                 self._rebuild()
@@ -2009,7 +2116,8 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
                 c = bounds_center([q["co"] for q in self.pts])
                 px = self._to_px(context, c)
                 if px is not None:
-                    text = (self.typed + "_") if self.typed else format_length(context, abs(self.d["height"]))
+                    text = typed_label(context, self.typed) if self.typed else \
+                        format_length(context, abs(self.d["height"]))
                     blf.size(font, 16)
                     w, _h = blf.dimensions(font, text)
                     blf.color(font, 1, 1, 1, 1)
@@ -2041,6 +2149,8 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         ("view3d.shape_draw_mode", {"type": 'P', "value": 'PRESS'}, {"properties": [("mode", 'OUTLINE')]}),
         ("view3d.shape_draw_mode", {"type": 'R', "value": 'PRESS'}, {"properties": [("mode", 'RECT')]}),
         ("view3d.shape_draw_mode", {"type": 'C', "value": 'PRESS'}, {"properties": [("mode", 'CIRCLE')]}),
+        # The grid / face highlight / snap dot before the first click (passes the event on)
+        ("view3d.shape_draw_hover", {"type": 'MOUSEMOVE', "value": 'ANY', "any": True}, None),
     )
 
     def draw_settings(context, layout, tool):
@@ -2073,7 +2183,7 @@ def menu_edit(self, context):
 
 
 _classes = (ShapeDrawSettings, ShapeDrawPoint, VIEW3D_OT_shape_draw, VIEW3D_OT_shape_draw_edit,
-            VIEW3D_OT_shape_draw_mode)
+            VIEW3D_OT_shape_draw_mode, VIEW3D_OT_shape_draw_hover)
 
 
 def register():
@@ -2084,9 +2194,15 @@ def register():
     bpy.types.VIEW3D_MT_object.append(menu_edit)
     bpy.types.VIEW3D_MT_object_context_menu.append(menu_edit)
     bpy.utils.register_tool(ShapeDrawTool, after={"builtin.measure"}, separator=True)
+    _IDLE_HANDLE[0] = bpy.types.SpaceView3D.draw_handler_add(_draw_idle, (), 'WINDOW', 'POST_VIEW')
 
 
 def unregister():
+    if _IDLE_HANDLE[0] is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_IDLE_HANDLE[0], 'WINDOW')
+        _IDLE_HANDLE[0] = None
+    _IDLE.clear()
+    _RUNNING[0] = False
     bpy.utils.unregister_tool(ShapeDrawTool)
     bpy.types.VIEW3D_MT_add.remove(menu_add)
     bpy.types.VIEW3D_MT_object.remove(menu_edit)
