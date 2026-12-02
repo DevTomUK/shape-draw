@@ -2,7 +2,7 @@
 import math, os, sys, types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 bpy = types.ModuleType("bpy")
-bpy.types = types.SimpleNamespace(PropertyGroup=object, Operator=object, Panel=object, WorkSpaceTool=object)
+bpy.types = types.SimpleNamespace(PropertyGroup=object, Operator=object, Panel=object, WorkSpaceTool=object, Menu=object)
 _p = lambda *a, **k: None
 bpy.props = types.SimpleNamespace(**{n: _p for n in ["StringProperty", "EnumProperty", "BoolProperty", "IntProperty",
     "FloatProperty", "FloatVectorProperty", "PointerProperty", "CollectionProperty"]})
@@ -65,4 +65,67 @@ assert sd.outline_ok([c((0, 0)), c((1, 0)), c((0, 1))]) and not sd.outline_ok([c
 spans = sd.dash_spans(100, 7, 5)
 assert spans[0] == (0.0, 0.07) and abs(spans[1][0] - 0.12) < 1e-9 and spans[-1][1] <= 1.0 and len(spans) == 9
 assert sd.dash_spans(0) == [] and sd.dash_spans(3) == [(0.0, 1.0)]
+# 0.3: the shape library
+opts = types.SimpleNamespace(sides=6, star_points=5, teeth=12, petals=6, star_inner=0.5, tooth_depth=0.18,
+                             petal_depth=0.35, thickness=0.33, slant=0.25, top_width=0.5, arrow_shaft=0.4,
+                             corner_radius=0.25)
+def area_of(pts, res=64):
+    return abs(sd.signed_area([q[0] for q in sd.dedupe_ring(sd.sample_outline(pts, res))]))
+for mode, (_name, _icon, family, count, amount, _tip) in sd.SHAPES.items():
+    if family == 'OUTLINE':
+        continue
+    for a, b in (((0, 0), (2, 1)), ((1, 1), (-1, -2))):
+        if family == 'BOX':
+            pts = sd.box_shape(mode, a, b, opts)
+        elif family == 'ARROW':
+            pts = sd.arrow_points(a, b, opts.arrow_shaft)
+        else:
+            pts = sd.radial_shape(mode, a, math.dist(a, b), math.atan2(b[1] - a[1], b[0] - a[0]), opts)
+        assert sd.outline_ok(pts), mode
+        assert all(math.isfinite(v) for q in pts for k in ("co", "h_in", "h_out") for v in q[k]), mode
+        assert area_of(pts) > 0.05, (mode, area_of(pts))
+    assert count is None or count in sd.COUNT_LABEL, mode
+    assert amount is None or amount in sd.AMOUNT_LABEL, mode
+    assert sd.MODE_HINTS[mode]
+in_menu = [m for _t, ms in sd.SHAPE_MENU for m in ms]
+assert sorted(in_menu) == sorted(sd.SHAPES), set(sd.SHAPES) ^ set(in_menu)
+assert len(sd.star_points((0, 0), 1, 0, 7, 0.5)) == 14
+assert len(sd.polygon_points((0, 0), 1, 0, 9)) == 9
+hexa = sd.polygon_points((0, 0), 1, math.pi / 2, 6)
+assert abs(hexa[0]["co"][0]) < 1e-9 and abs(hexa[0]["co"][1] - 1) < 1e-9  # a corner faces the mouse
+g = area_of(sd.gear_points((0, 0), 1, 0, 12, 0.2))
+assert math.pi * 0.8 ** 2 < g < math.pi, g
+f = sd.flower_points((0, 0), 1, 0, 6, 0.35)
+far = max(math.hypot(*sd.cubic(f[i]["co"], f[i]["h_out"], f[(i + 1) % 6]["h_in"], f[(i + 1) % 6]["co"], 0.5))
+          for i in range(6))
+assert abs(far - 1) < 1e-6, far  # petals reach the radius
+semi = sd.semicircle_points((0, 0), 1, math.pi / 2)
+assert abs(area_of(semi) - math.pi / 2) < 2e-3, area_of(semi)
+assert abs(area_of(sd.box_shape('ELLIPSE', (0, 0), (4, 2), opts)) - math.pi * 2) < 1e-2
+# rounded corners
+sq4 = sd.rect_points((0, 0), (2, 2))
+assert sd.can_fillet(sq4[3], sq4[0], sq4[1]) and not sd.can_fillet(c((0, 0)), c((1, 0)), c((2, 0)))
+t1, t2 = sd.fillet_corner(sq4[3], sq4[0], sq4[1], 0.5)
+assert math.dist(t1["co"], (0, 0.5)) < 1e-9 and math.dist(t2["co"], (0.5, 0)) < 1e-9 and t1["smooth"] and t2["smooth"]
+mx, my = sd.cubic(t1["co"], t1["h_out"], t2["h_in"], t2["co"], 0.5)
+assert abs(math.dist((mx, my), (0.5, 0.5)) - 0.5) < 1e-3  # on the arc around the corner's centre
+rr = sd.fillet_points(sq4, 0.5)
+assert len(rr) == 8 and abs(area_of(rr) - (4 - (4 - math.pi) * 0.25)) < 1e-3, area_of(rr)
+assert len(sd.fillet_points(sq4, 0.5, only={2})) == 5
+slot = sd.box_shape('SLOT', (0, 0), (2, 1), opts)
+assert len(slot) == 6 and abs(area_of(slot) - (2 - (4 - math.pi) * 0.25)) < 1e-3, (len(slot), area_of(slot))
+huge = sd.fillet_points(sq4, 50)  # capped at half of each edge: a circle
+assert len(huge) == 4 and abs(area_of(huge) - math.pi) < 1e-2
+assert sd.fillet_corner(c((0, 0)), c((1, 0)), c((2, 0)), 1) == [c((1, 0))]
+# extrude rings
+assert sd.extrude_rings(2) == [(0.0, 1.0), (2, 1.0)]
+assert sd.extrude_rings(-2, 0.5) == [(0.0, 1.0), (-2, 0.5)]
+assert sd.extrude_rings(2, 1.0, True) == [(-2, 1.0), (2, 1.0)]
+assert sd.extrude_rings(-2, 0.0, True) == [(-2, 0.0), (0.0, 1.0), (2, 0.0)]
+# option keys
+ev = lambda t, shift=False, value='PRESS': types.SimpleNamespace(type=t, shift=shift, value=value)
+assert sd.option_key(ev('WHEELUPMOUSE')) == ('COUNT', 1)
+assert sd.option_key(ev('WHEELDOWNMOUSE', True)) == ('AMOUNT', -1)
+assert sd.option_key(ev('LEFT_BRACKET')) == ('AMOUNT', -1) and sd.option_key(ev('NUMPAD_PLUS')) == ('COUNT', 1)
+assert sd.option_key(ev('A')) == (None, 0) and sd.option_key(ev('EQUAL', value='RELEASE')) == (None, 0)
 print("SMOKE_OK")

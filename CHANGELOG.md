@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0
+
+**A shape library** (Q with the tool active, or the tool header)
+- 22 ready-made shapes besides the outline. Box shapes go corner to corner: rectangle, rounded
+  rectangle, slot, ellipse, triangle, right triangle, diamond, parallelogram, trapezoid, cross,
+  L bracket, T section, channel, chevron and heart. Round shapes grow from the centre and turn to
+  face the mouse: circle, semicircle, polygon, star, cog and flower. The arrow goes tail to tip.
+- While sizing one, the mouse wheel (or + and -) changes the sides, points, teeth or petals, and
+  Shift+wheel (or [ and ]) changes the depth, thickness or corner radius. Shift stands round
+  shapes upright, and you can type an exact radius.
+- Every shape is a normal outline, so Edit Outline, bevels and attaching all work on it.
+
+**Snap to the face you're drawing on**
+- Points snap to the corners, edge middles and edges of the face under the mouse, shown with a
+  cyan marker. Ctrl turns it off along with the grid, or switch it off in the tool header.
+
+**Rounded corners**
+- In Edit Outline, press F over a corner and move the mouse (or type a number) to round it.
+  Press F with no point under the mouse to round every sharp corner at once.
+
+**Both ways and taper**
+- While extruding, B pulls the shape out to both sides of the drawing, and the mouse wheel
+  (or [ and ]) tapers the far end. At 0% it comes to a point, so a polygon makes a pyramid and a
+  circle makes a cone. Both are in the redo panel, and H in Edit Outline can change them later.
+
 ## 0.2.1
 
 Fixes from a review (thank you):

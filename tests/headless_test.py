@@ -9,7 +9,7 @@ import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0)):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -23,6 +23,7 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     f.height, f.output, f.bevel, f.bevel_segments, f.resolution = height, output, bevel, 2, 12
     f.bevel_free_only = free_only
     f.attach, f.target = attach, target
+    f.taper, f.symmetric = taper, symmetric
     f.report = lambda lvl, msg: print("REPORT", lvl, msg)
     sd._point_dict = lambda p: {"co": p.co, "h_in": p.h_in, "h_out": p.h_out, "smooth": p.smooth}
     res = op_cls.execute(f, bpy.context)
@@ -274,5 +275,93 @@ us.system, us.length_unit, us.scale_length = 'METRIC', 'MILLIMETERS', 0.001
 assert sd.typed_label(bpy.context, "1") == "1 mm_"
 us.system, us.length_unit, us.scale_length = 'METRIC', 'ADAPTIVE', 1.0
 assert sd.parse_length(bpy.context, "x") is None
+
+# 0.3: taper and both ways
+def manifold(ob):
+    bm = bmesh.new(); bm.from_mesh(ob.data)
+    ok = all(e.is_manifold for e in bm.edges)
+    bm.free()
+    return ok
+sq2 = sd.rect_points((0, 0), (2, 2))
+res, ob = run(sq2, 3.0, taper=0.0)                       # a pyramid
+v = volume(ob)
+print("PYRAMID", len(ob.data.vertices), len(ob.data.polygons), v)
+assert len(ob.data.vertices) == 5 and len(ob.data.polygons) == 5 and manifold(ob)
+assert v[1] and abs(v[0] - 4 * 3 / 3) < 1e-4
+res, ob = run(sq2, 2.0, taper=0.5)                       # a frustum
+v = volume(ob)
+assert v[1] and manifold(ob) and abs(v[0] - 2 / 3 * (4 + 1 + 2)) < 1e-4, v
+res, ob = run(sq2, -2.0, taper=0.5)                      # pulled down: still faces outwards
+assert volume(ob)[1] and abs(volume(ob)[0] - 2 / 3 * 7) < 1e-4
+res, ob = run(sq2, 1.0, symmetric=True)                  # both ways: twice as tall, centred on the drawing
+bpy.context.view_layer.update()
+zs = [(ob.matrix_world @ vt.co).z for vt in ob.data.vertices]
+print("BOTH_WAYS", round(min(zs), 4), round(max(zs), 4), volume(ob))
+assert abs(min(zs) + 1) < 1e-6 and abs(max(zs) - 1) < 1e-6 and abs(volume(ob)[0] - 8) < 1e-4
+res, ob = run(sq2, 1.0, symmetric=True, taper=0.0)       # a diamond (bipyramid)
+assert len(ob.data.vertices) == 6 and manifold(ob) and abs(volume(ob)[0] - 2 * 4 / 3) < 1e-4
+res, ob = run(sd.circle_points((0, 0), 1.0), 2.0, taper=0.0)  # a cone, smooth sides
+v = volume(ob)
+print("CONE", v, sum(p.use_smooth for p in ob.data.polygons))
+assert v[1] and manifold(ob) and abs(v[0] - math.pi * 2 / 3) < 0.02
+res, ob = run(sq2, 1.0, symmetric=True, taper=0.5, bevel=0.1, free_only=True)
+assert manifold(ob) and ob.data.attributes.get("bevel_weight_edge") is not None
+res, ob = run(arch, 0.6, output='CURVE', symmetric=True)
+bpy.context.view_layer.update()
+dcs = sd.load_outline(ob)
+print("CURVE_BOTH", tuple(round(x, 3) for x in ob.dimensions), dcs["base_z"], dcs["symmetric"])
+assert abs(ob.dimensions.z - 1.2) < 1e-3 and dcs["base_z"] == 0.0 and dcs["symmetric"]
+# the taper and both-ways settings are stored and survive a rebuild
+res, ob = run(sq2, 2.0, taper=0.5)
+dt = sd.load_outline(ob)
+assert dt["taper"] == 0.5 and not dt["symmetric"]
+sd.rebuild_from_outline(ob, dt)
+assert abs(volume(ob)[0] - 2 / 3 * 7) < 1e-4
+# a 0.2 outline (no taper / symmetric keys) still loads
+legacy = dict(ob["shape_draw"].to_dict()); legacy.pop("taper"); legacy.pop("symmetric")
+ob["shape_draw"] = legacy
+assert sd.load_outline(ob)["taper"] == 1.0 and sd.load_outline(ob)["symmetric"] is False
+# a cut ignores both ways
+cube = fresh_cube()
+res, ob = run(inner, 0.5, attach='CUT', target=cube.name, origin=(0, 0, 1), symmetric=True, taper=0.5)
+assert not sd.load_outline(sd.outline_owner(cube))["symmetric"]
+
+# every library shape builds a clean solid
+import types
+opts = types.SimpleNamespace(sides=6, star_points=5, teeth=12, petals=6, star_inner=0.5, tooth_depth=0.18,
+                             petal_depth=0.35, thickness=0.33, slant=0.25, top_width=0.5, arrow_shaft=0.4,
+                             corner_radius=0.25)
+for mode, (_name, icon, family, _count, _amount, _tip) in sd.SHAPES.items():
+    if family == 'BOX':
+        pts = sd.box_shape(mode, (0, 0), (2, 1.5), opts)
+    elif family == 'RADIAL':
+        pts = sd.radial_shape(mode, (0, 0), 1.0, 0.3, opts)
+    elif family == 'ARROW':
+        pts = sd.arrow_points((0, 0), (2, 0.5), opts.arrow_shaft)
+    else:
+        continue
+    res, ob = run(pts, 0.5)
+    v = volume(ob)
+    print("LIBRARY", mode, res, len(ob.data.vertices), v)
+    assert res == {'FINISHED'} and v[1] and v[0] > 0 and manifold(ob), mode
+    assert mode == 'OUTLINE' or icon in bpy.types.UILayout.bl_rna.functions["prop"].parameters["icon"].enum_items, icon
+
+# Edit Outline: F rounds a corner, all of them with nothing under the mouse
+res, ob = run(sd.rect_points((0, 0), (2, 2)), 1.0)
+f = F()
+f.ob, f.d = ob, sd.load_outline(ob)
+f.pts = [dict(q) for q in f.d["points"]]
+f.original_data = ob.data
+f.report = lambda lvl, msg: print("REPORT", lvl, msg)
+f.hover = ('POINT', 0)
+assert f._fillet_targets() == {0}
+f.hover = None
+assert f._fillet_targets() == {0, 1, 2, 3}
+f.pts = sd.fillet_points(f.pts, 0.5)
+f._set_symmetric(True)
+f.d["taper"] = 0.5
+f._rebuild()
+print("EDIT_ROUNDED", len(f.pts), volume(ob))
+assert len(f.pts) == 8 and manifold(ob)
 
 print("ALL_OK")

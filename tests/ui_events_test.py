@@ -440,6 +440,159 @@ def units_check():
     us.system, us.length_unit, us.scale_length = 'METRIC', 'ADAPTIVE', 1.0
 
 
+def wheel(up, xy, **mods):
+    ev('WHEELUPMOUSE' if up else 'WHEELDOWNMOUSE', 'PRESS', xy, **mods)
+
+
+def gear_wheel():
+    """Cog: centre, size, wheel up three times (teeth), Shift+wheel once (depth), click, height."""
+    s = bpy.context.scene.shape_draw
+    s.mode, s.teeth, s.tooth_depth = 'GEAR', 12, 0.2
+    tool_props().attach = 'OFF'
+    state["names"] = {o.name for o in bpy.data.objects}
+    c = px(6, 6)
+    move(c)
+    click(c)
+    move(px(6.6, 6))
+    move(px(7, 6))
+    for _ in range(3):
+        wheel(True, px(7, 6))
+    wheel(True, px(7, 6), shift=True)
+    click(px(7, 6))
+    type_text(".5", c)
+    key('RET', c)
+
+
+def gear_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    s = bpy.context.scene.shape_draw
+    d = sd.load_outline(ob) if ob else None
+    check("cog: wheel added 3 teeth", s.teeth == 15, s.teeth)
+    check("cog: Shift+wheel deepened the teeth", abs(s.tooth_depth - 0.25) < 1e-6, s.tooth_depth)
+    check("cog: 15 teeth built (4 points each)", d is not None and len(d["points"]) == 60, d and len(d["points"]))
+    check("cog: radius 1, height 0.5", ob is not None and abs(ob.dimensions.z - 0.5) < 1e-3
+          and abs(max(ob.dimensions.x, ob.dimensions.y) - 2.0) < 0.05, ob and dims(ob))
+
+
+def switch_start():
+    """Start a rectangle, then pick Polygon from the menu while the tool is running."""
+    s = bpy.context.scene.shape_draw
+    s.mode, s.sides = 'RECT', 6
+    a = px(9, 6)
+    move(a)
+    click(a)
+
+
+def switch_pick():
+    check("menu: rectangle started", modal_ops() == ['VIEW3D_OT_shape_draw'], modal_ops())
+    key('Q', px(9, 6))                       # passes through to the tool's Q: the shapes menu
+    state["q_modal"] = modal_ops()
+
+
+def switch_menu_closed():
+    key('ESC', px(9, 6))                     # closes the menu only
+
+
+def switch_pick2():
+    check("menu: Q keeps the shape tool running", state["q_modal"] == ['VIEW3D_OT_shape_draw']
+          and modal_ops() == ['VIEW3D_OT_shape_draw'], (state["q_modal"], modal_ops()))
+    bpy.context.scene.shape_draw.mode = 'POLYGON'   # what clicking Polygon in the menu does
+    c = px(9, 6)
+    move(c)
+    click(c)
+    move(px(9.5, 6))
+    click(px(10, 6))
+    type_text(".5", c)
+    key('RET', c)
+
+
+def switch_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    check("menu: switched to a hexagon mid-draw", d is not None and len(d["points"]) == 6
+          and not any(q["smooth"] for q in d["points"]), d and len(d["points"]))
+
+
+def taper_step():
+    """Rectangle, then B (both ways) and wheel down 10 times (taper to a point): a diamond."""
+    bpy.context.scene.shape_draw.mode = 'RECT'
+    a = px(-3.5, -3)
+    move(a)
+    drag(a, px(-1.5, -1))
+    key('B', a)
+    for _ in range(10):
+        wheel(False, a)
+    type_text("1", a)
+    key('RET', a)
+
+
+def taper_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    check("taper: both ways, to a point", d is not None and d["symmetric"] and d["taper"] == 0.0,
+          d and (d["symmetric"], d["taper"]))
+    check("taper: a double pyramid 2 x 2 x 2", ob is not None and len(ob.data.vertices) == 6
+          and dims(ob) == [2.0, 2.0, 2.0], ob and (len(ob.data.vertices), dims(ob)))
+    tp = tool_props()
+    check("taper: the next shape starts straight again", True, (tp.taper, tp.symmetric))
+
+
+def snap_setup():
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(11, -1, 1))  # top corners at x 10..12, y -2..0, z 2
+    bpy.context.active_object.name = "SnapCube"
+    s = bpy.context.scene.shape_draw
+    s.snap_step = 0.3                       # the grid misses the corners, so a hit means geometry snapping
+    state["names"] = {o.name for o in bpy.data.objects}
+    move(px(10.06, -1.94, 2))
+    move(px(10.05, -1.95, 2))
+
+
+def snap_hover_check():
+    check("snap: corner of the face before the first click", sd._IDLE.snap_kind == 'VERT'
+          and sd._IDLE.hover is not None and abs(sd._IDLE.hover[0] - 10) < 1e-6
+          and abs(sd._IDLE.hover[1] + 2) < 1e-6, (sd._IDLE.snap_kind, sd._IDLE.hover))
+    a, b = px(10.05, -1.95, 2), px(11.96, 0.05, 2)
+    move(a)
+    drag(a, b)
+    type_text(".5", a)
+    key('RET', a)
+
+
+def snap_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    bpy.context.scene.shape_draw.snap_step = 0.25
+    check("snap: rectangle corner to corner of the face", ob is not None and dims(ob) == [2.0, 2.0, 0.5]
+          and abs(ob.matrix_world.translation.x - 11) < 1e-4 and abs(ob.matrix_world.translation.y + 1) < 1e-4,
+          ob and (dims(ob), tuple(ob.matrix_world.translation)))
+    state["snapped"] = ob.name if ob else None
+
+
+def fillet_step():
+    """E on that block, hover a corner, F, type 0.5, Enter; Enter again to keep."""
+    top = px(11, -1, 2.5)
+    move(top)
+    key('E', top)
+    corner = px(10, -2, 2)
+    move((corner[0] + 1, corner[1]))
+    move(corner)
+    key('F', corner)
+    type_text(".5", corner)
+    key('RET', corner)
+    key('RET', corner)
+
+
+def fillet_check():
+    ob = bpy.data.objects.get(state.get("snapped") or "")
+    d = sd.load_outline(ob) if ob else None
+    check("round corner: F made one corner an arc", d is not None and len(d["points"]) == 5
+          and sum(q["smooth"] for q in d["points"]) == 2, d and [q["smooth"] for q in d["points"]])
+    check("round corner: edit closed", not modal_ops(), modal_ops())
+
+
 def face_hover():
     """Hovering over the block's side with the tool highlights that face before any click."""
     move(px(8.0, 0.2, 1.0))
@@ -472,7 +625,10 @@ def preview_check():
 
 STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_lengths, typed_check, rect_square, rect_check,
          circle_typed, circle_check, make_block, parent_check, cut_check, join_check, curve_check,
-         edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check, preview_step,
+         edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check,
+         gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
+         switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
+         fillet_check, preview_step,
          preview_check]
 
 

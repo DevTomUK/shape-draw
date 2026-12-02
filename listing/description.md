@@ -8,12 +8,12 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 ### Features
 
 - **Corners and curves in one outline**: click for a sharp corner, click and drag for a smooth curved point.
-- **Quick rectangles and circles**: drag one out from corner to corner or from the centre, with Shift for a square and a typed radius for exact circles.
+- **A library of 22 shapes** (press Q): rectangles, rounded rectangles, slots, ellipses, triangles, polygons, stars, cogs, flowers, hearts, arrows, crosses, L, T and U profiles and more. The mouse wheel sets the sides, points or teeth while you size them.
 - **Draw on any surface**: click a face of another object and the shape starts on that face. The face is highlighted and a snap grid appears on it.
-- **Precise when you need it**: grid snapping, live edge lengths in your scene's units, typed edge lengths and heights, Shift for 15° angles, and edges that lock onto the grid axis when nearly lined up.
-- **Pull it up**: move the mouse to set the height, or type an exact number. A clean preview shows the drawn shape filled, its outline lines and a dotted arrow for the pull.
+- **Precise when you need it**: snapping to the corners, edge middles and edges of the face you're drawing on, grid snapping, live edge lengths in your scene's units, typed edge lengths and heights, Shift for 15° angles, and edges that lock onto the grid axis when nearly lined up.
+- **Pull it up**: move the mouse to set the height, or type an exact number. B pulls both ways, and the wheel tapers the far end, all the way to a point for pyramids and cones.
 - **Attach to what you drew on**: parent to the object, join into it, or cut into it with a live boolean you can still move.
-- **Edit the outline later**: point at a shape and press E to move points, reshape curves, add or remove points and change the height. It rebuilds in place, keeping its modifiers, materials and parent.
+- **Edit the outline later**: point at a shape and press E to move points, reshape curves, round corners, add or remove points and change the height. It rebuilds in place, keeping its modifiers, materials and parent.
 - **Tweak afterwards**: the redo panel changes height, bevel (with an *Only Free Edges* option that leaves the base sharp), mesh or curve output and curve smoothness.
 
 ### How to use
@@ -31,12 +31,15 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 | Ctrl | turn grid snapping off |
 | Backspace | remove the last point |
 | P / R / C | outline / rectangle / circle |
+| Q | all shapes |
+| Wheel | sides, points, teeth |
 | E over a shape | edit its outline |
 | Right-click / Esc | cancel |
 
 | While extruding | |
 | --- | --- |
 | Move the mouse / type a number | height |
+| B / wheel | both ways / taper |
 | Click / Enter | finish |
 | Right-click | back to drawing |
 

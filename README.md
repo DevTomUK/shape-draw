@@ -27,18 +27,26 @@ Pick **Draw Shape** in the toolbar (or Add > Draw Shape).
 | Ctrl | turn grid snapping off (edges still lock onto the X / Y axis) |
 | Backspace / Ctrl+Z | remove the last point |
 | P / R / C | outline / rectangle / circle (also before the first click) |
+| Q | every shape: polygons, stars, cogs, slots, brackets, arrows... |
 | Right-click / Esc | cancel |
 
-| Rectangle and circle | |
+Points snap to the corners, edge middles and edges of the face you're drawing on (a cyan marker shows it), as well as to the grid.
+
+| Shapes (Q) | |
 | --- | --- |
-| Rectangle: click or drag | corner to corner (Shift for a square) |
-| Circle: click, then click or drag | centre, then radius |
-| Circle: type a number | exact radius |
+| Box shapes: click or drag | corner to corner (Shift for a square). Rectangle, rounded rectangle, slot, ellipse, triangles, diamond, parallelogram, trapezoid, cross, L bracket, T section, channel, chevron, heart |
+| Round shapes: click, then click or drag | centre, then size, turned to face the mouse (Shift: upright). Circle, semicircle, polygon, star, cog, flower |
+| Arrow: click, then click or drag | tail, then tip |
+| Type a number | exact radius / length |
+| Wheel or + - | sides, points, teeth or petals |
+| Shift+wheel or [ ] | depth, thickness or corner radius |
 
 | While extruding | |
 | --- | --- |
 | Move the mouse | height (snaps to the grid step) |
 | Type a number | exact height (- flips it) |
+| B | both ways from the drawing |
+| Wheel or [ ] | taper the far end (0% comes to a point: pyramids and cones) |
 | Click / Enter | finish |
 | Right-click | back to drawing |
 
@@ -51,15 +59,16 @@ With the Draw Shape tool active, point at a shape and press **E** (or select it 
 | Drag a point or handle | move it (Alt on a handle breaks the curve) |
 | Click an edge | add a point there |
 | V / double-click a point | corner or curve |
+| F | round the corner under the mouse (or every corner), move or type the radius |
 | X / Delete over a point | remove it |
-| H | change the height |
+| H | change the height (B and the wheel work here too) |
 | Enter / Esc | keep / undo the changes |
 
 The object is rebuilt in place and keeps its position, parent, modifiers and materials. Select an object with a cut in it to edit its newest cut. Shapes made before 0.2.0 don't have a stored outline.
 
 Click a face of another object to start the shape on that face. Then use **Attach** in the redo panel to parent the shape to that object, join it in, or cut it in with a live boolean.
 
-Tool settings (header or N panel): shape (outline, rectangle, circle), grid step and snapping, Lock to Axis, Draw on Surfaces.
+Tool settings (header or N panel): shape and its options, grid step and snapping, snapping to geometry, Lock to Axis, Draw on Surfaces.
 
 ## Develop
 

@@ -15,29 +15,37 @@ Drawing:
                      the X / Y axis when nearly lined up; "Lock to Axis" turns that off)
   Backspace / Ctrl+Z remove the last point
   P / R / C          switch to outline / rectangle / circle (any time with the tool active)
+  Q                  every shape: polygons, stars, cogs, slots, brackets, arrows...
   Esc / RMB          cancel
-Rectangle:
+  Near a corner, edge middle or edge of the face you're drawing on, points snap onto it.
+Box shapes (rectangle, rounded rectangle, slot, ellipse, triangles, brackets, heart...):
   click or drag      corner to corner (Shift: square)
-Circle:
-  click, then click or drag   centre, then radius (type a number for an exact radius)
+Round shapes (circle, polygon, star, cog, flower, semicircle) and the arrow:
+  click, then click or drag   centre, then size; the shape turns to face the mouse
+                     (Shift: upright; type a number for an exact radius / length)
+  wheel / + -        sides, points, teeth or petals
+  Shift+wheel / [ ]  depth, thickness, corner radius...
 Extruding:
   move mouse         set the height (snaps to the grid step)
   type a number      exact height (Backspace edits, - flips)
+  B                  both ways from the drawing
+  wheel / [ ]        taper the far end (0% comes to a point)
   LMB / Enter        finish
   RMB                back to drawing
 Edit Outline (E over a shape with the tool active, the tool header, or the Object / right-click menu):
   drag a point / handle      move it (Alt on a handle breaks the curve)
   click an edge              add a point there, keeping the curve's shape
   V / double-click a point   switch it between corner and curve
+  F                          round the corner under the mouse (or every corner): move or type the radius
   X / Delete over a point    remove it
-  H                          change the height (move up / down or type a number)
+  H                          change the height (move up / down or type a number; B, wheel as above)
   Enter / Space              keep the changes, Esc puts everything back
 """
 
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 2, 1),
+    "version": (0, 3, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -281,17 +289,368 @@ def segment_midpoint(a, b):
     return cubic(a["co"], a["h_out"], b["h_in"], b["co"], 0.5)
 
 
+# -- rounded corners ----------------------------------------------------------
+
+def _corner(c):
+    return {"co": c, "h_in": c, "h_out": c, "smooth": False}
+
+
+def _unit(dx, dy):
+    d = math.hypot(dx, dy)
+    return (dx / d, dy / d, d) if d > 1e-12 else (0.0, 0.0, 0.0)
+
+
+def can_fillet(prev, p, nxt):
+    """A sharp corner between two straight edges that aren't lined up."""
+    if p["smooth"] or not segment_is_straight(prev, p) or not segment_is_straight(p, nxt):
+        return False
+    ax, ay, la = _unit(prev["co"][0] - p["co"][0], prev["co"][1] - p["co"][1])
+    bx, by, lb = _unit(nxt["co"][0] - p["co"][0], nxt["co"][1] - p["co"][1])
+    if la < 1e-9 or lb < 1e-9:
+        return False
+    return abs(ax * bx + ay * by) < 0.9995  # not a straight run or a spike
+
+
+def fillet_corner(prev, p, nxt, radius, reach=0.5):
+    """Corner p rounded with an arc of `radius`, as two points (or [p] when it can't be).
+
+    The arc never eats more than `reach` of either neighbouring edge, so rounding
+    every corner of a shape at once can't make them overlap.
+    """
+    if radius <= 1e-9 or not can_fillet(prev, p, nxt):
+        return [dict(p)]
+    cx, cy = p["co"]
+    ax, ay, la = _unit(prev["co"][0] - cx, prev["co"][1] - cy)
+    bx, by, lb = _unit(nxt["co"][0] - cx, nxt["co"][1] - cy)
+    theta = math.acos(max(-1.0, min(1.0, ax * bx + ay * by)))  # inner angle at the corner
+    tan_half = math.tan(theta / 2)
+    d = radius / tan_half
+    d_max = min(la, lb) * reach
+    if d > d_max:
+        d = d_max
+        radius = d * tan_half
+    sweep = math.pi - theta
+    k = 4.0 / 3.0 * math.tan(sweep / 4) * radius
+    t1 = (cx + ax * d, cy + ay * d)
+    t2 = (cx + bx * d, cy + by * d)
+    return [
+        {"co": t1, "h_in": t1, "h_out": (t1[0] - ax * k, t1[1] - ay * k), "smooth": True},
+        {"co": t2, "h_in": (t2[0] - bx * k, t2[1] - by * k), "h_out": t2, "smooth": True},
+    ]
+
+
+def merge_coincident(points, eps=1e-7):
+    """Merge neighbouring points that sit on top of each other (keeping both curves)."""
+    out = []
+    for q in points:
+        if out and _same(out[-1]["co"], q["co"], eps):
+            out[-1] = {"co": out[-1]["co"], "h_in": out[-1]["h_in"], "h_out": q["h_out"],
+                       "smooth": out[-1]["smooth"] or q["smooth"]}
+        else:
+            out.append(dict(q))
+    if len(out) > 1 and _same(out[-1]["co"], out[0]["co"], eps):
+        last = out.pop()
+        out[0] = {"co": out[0]["co"], "h_in": last["h_in"], "h_out": out[0]["h_out"],
+                  "smooth": out[0]["smooth"] or last["smooth"]}
+    return out
+
+
+def fillet_points(points, radius, only=None):
+    """Round the corners of a closed outline (all of them, or the indices in `only`)."""
+    n = len(points)
+    out = []
+    for i, q in enumerate(points):
+        if only is None or i in only:
+            out += fillet_corner(points[i - 1], q, points[(i + 1) % n], radius)
+        else:
+            out.append(dict(q))
+    return merge_coincident(out)
+
+
+# -- the shape library ----------------------------------------------------------
+#
+# Box shapes fill the rectangle between two corners; radial shapes grow from a
+# centre (`ang` is where the mouse is, the shape turns to face it); the arrow runs
+# from tail to tip. `s` holds the shape settings (sides, thickness, ...).
+
+def _arc(c, r, a0, a1):
+    """Bezier handles for the arc around c from angle a0 to a1: (start handle, end handle)."""
+    k = 4.0 / 3.0 * math.tan((a1 - a0) / 4) * r
+    p0 = (c[0] + math.cos(a0) * r, c[1] + math.sin(a0) * r)
+    p1 = (c[0] + math.cos(a1) * r, c[1] + math.sin(a1) * r)
+    return ((p0[0] - math.sin(a0) * k, p0[1] + math.cos(a0) * k),
+            (p1[0] + math.sin(a1) * k, p1[1] - math.cos(a1) * k))
+
+
+def _polar(c, r, a):
+    return (c[0] + math.cos(a) * r, c[1] + math.sin(a) * r)
+
+
+def _arc_ring(c, spans):
+    """Points for a closed ring of arcs and straight runs.
+
+    spans: [(radius, a0, a1, curved)] in order; neighbouring spans that don't meet
+    are joined by straight edges."""
+    pts = []
+    for r, a0, a1, curved in spans:
+        p0, p1 = _polar(c, r, a0), _polar(c, r, a1)
+        if curved:
+            h0, h1 = _arc(c, r, a0, a1)
+            pts.append({"co": p0, "h_in": p0, "h_out": h0, "smooth": False})
+            pts.append({"co": p1, "h_in": h1, "h_out": p1, "smooth": False})
+        else:
+            pts += [_corner(p0), _corner(p1)]
+    return merge_coincident(pts)
+
+
+def polygon_points(c, r, ang, sides):
+    n = max(3, int(sides))
+    return [_corner(_polar(c, r, ang + 2 * math.pi * i / n)) for i in range(n)]
+
+
+def star_points(c, r, ang, count, inner):
+    n = max(3, int(count))
+    ri = r * max(0.02, min(0.98, inner))
+    return [_corner(_polar(c, r if i % 2 == 0 else ri, ang + math.pi * i / n)) for i in range(2 * n)]
+
+
+def gear_points(c, r, ang, teeth, depth):
+    """A spur gear (cog): flat-topped teeth on the outer radius, round gaps on the root circle."""
+    n = max(3, int(teeth))
+    rr = r * (1.0 - max(0.02, min(0.9, depth)))
+    p = 2 * math.pi / n
+    spans = []
+    for i in range(n):
+        a = ang + i * p
+        spans.append((rr, a - 0.68 * p, a - 0.32 * p, True))   # the gap before this tooth
+        spans.append((r, a - 0.17 * p, a + 0.17 * p, True))     # the tooth's top
+    return _arc_ring(c, spans)
+
+
+def flower_points(c, r, ang, petals, depth):
+    """Round petals: arcs bulging out to r, meeting in sharp dips at r * (1 - depth)."""
+    n = max(3, int(petals))
+    ri = r * (1.0 - max(0.05, min(0.95, depth)))
+    p = 2 * math.pi / n
+    spread = 0.12 * p
+    # handle radius that puts the middle of each petal's curve right on r
+    bulge = (8 * r - 2 * ri * math.cos(p / 2)) / (6 * math.cos(p / 2 - spread))
+    pts = []
+    for i in range(n):
+        a0 = ang + (i - 0.5) * p
+        pts.append({"co": _polar(c, ri, a0), "h_in": _polar(c, bulge, a0 - spread),
+                    "h_out": _polar(c, bulge, a0 + spread), "smooth": False})
+    return pts
+
+
+def semicircle_points(c, r, ang):
+    """Half a circle, rounded side towards the mouse, flat side through the centre."""
+    pts = _arc_ring(c, [(r, ang - math.pi / 2, ang, True), (r, ang, ang + math.pi / 2, True)])
+    pts[1]["smooth"] = True  # the top of the curve is one smooth arc
+    return pts
+
+
+def arrow_points(a, b, shaft):
+    ux, uy, length = _unit(b[0] - a[0], b[1] - a[1])
+    if length < 1e-9:
+        return []
+    nx, ny = -uy, ux
+    head_len = length * 0.4
+    head_w = length * 0.28
+    sw = head_w * max(0.05, min(0.95, shaft))
+    nk = (a[0] + ux * (length - head_len), a[1] + uy * (length - head_len))
+    co = [(a[0] + nx * sw, a[1] + ny * sw), (nk[0] + nx * sw, nk[1] + ny * sw),
+          (nk[0] + nx * head_w, nk[1] + ny * head_w), tuple(b),
+          (nk[0] - nx * head_w, nk[1] - ny * head_w), (nk[0] - nx * sw, nk[1] - ny * sw),
+          (a[0] - nx * sw, a[1] - ny * sw)]
+    return [_corner(q) for q in co]
+
+
+def ellipse_points(c, rx, ry):
+    k = CIRCLE_K
+    cx, cy = c
+    return [
+        {"co": (cx + rx, cy), "h_in": (cx + rx, cy - k * ry), "h_out": (cx + rx, cy + k * ry), "smooth": True},
+        {"co": (cx, cy + ry), "h_in": (cx + k * rx, cy + ry), "h_out": (cx - k * rx, cy + ry), "smooth": True},
+        {"co": (cx - rx, cy), "h_in": (cx - rx, cy + k * ry), "h_out": (cx - rx, cy - k * ry), "smooth": True},
+        {"co": (cx, cy - ry), "h_in": (cx - k * rx, cy - ry), "h_out": (cx + k * rx, cy - ry), "smooth": True},
+    ]
+
+
+# Heart in a unit box: (co, h_in, h_out, smooth), tip at the bottom middle
+_HEART = (
+    ((0.5, 0.0), (0.72, 0.2), (0.28, 0.2), False),
+    ((0.0, 0.66), (0.0, 0.42), (0.0, 0.86), True),
+    ((0.26, 1.0), (0.1, 1.0), (0.42, 1.0), True),
+    ((0.5, 0.8), (0.5, 0.93), (0.5, 0.93), False),
+    ((0.74, 1.0), (0.58, 1.0), (0.9, 1.0), True),
+    ((1.0, 0.66), (1.0, 0.86), (1.0, 0.42), True),
+)
+
+
+def box_frame(a, b, square=False, upright=True):
+    """(x0, y0, w, h) for the box from a to b. Upright shapes always stand the right way up;
+    the others grow out of the corner you started from (negative w / h flip them)."""
+    w, h = b[0] - a[0], b[1] - a[1]
+    if square:
+        side = max(abs(w), abs(h))
+        w, h = math.copysign(side, w or 1.0), math.copysign(side, h or 1.0)
+    if upright:
+        return min(a[0], a[0] + w), min(a[1], a[1] + h), abs(w), abs(h)
+    return a[0], a[1], w, h
+
+
+def box_shape(mode, a, b, s, square=False):
+    """Points for a box-drawn shape between corners a and b."""
+    upright = mode not in {'RIGHT_TRIANGLE', 'L_SHAPE', 'CHEVRON'}
+    x0, y0, w, h = box_frame(a, b, square, upright)
+    if abs(w) < 1e-9 or abs(h) < 1e-9:
+        return []
+    m = lambda u, v: (x0 + u * w, y0 + v * h)  # noqa: E731
+    poly = lambda uv: [_corner(m(u, v)) for u, v in uv]  # noqa: E731
+    small = min(abs(w), abs(h))
+    t = max(0.02, min(0.98, s.thickness)) * small
+    tx, ty = math.copysign(t, w), math.copysign(t, h)
+    if mode == 'RECT':
+        return poly([(0, 0), (1, 0), (1, 1), (0, 1)])
+    if mode == 'ROUNDED':
+        return fillet_points(poly([(0, 0), (1, 0), (1, 1), (0, 1)]), max(0.0, s.corner_radius))
+    if mode == 'SLOT':
+        return fillet_points(poly([(0, 0), (1, 0), (1, 1), (0, 1)]), small)
+    if mode == 'ELLIPSE':
+        return ellipse_points((x0 + w / 2, y0 + h / 2), w / 2, h / 2)
+    if mode == 'TRIANGLE':
+        return poly([(0, 0), (1, 0), (0.5, 1)])
+    if mode == 'RIGHT_TRIANGLE':
+        return poly([(0, 0), (1, 0), (0, 1)])
+    if mode == 'DIAMOND':
+        return poly([(0.5, 0), (1, 0.5), (0.5, 1), (0, 0.5)])
+    if mode == 'PARALLELOGRAM':
+        k = max(0.0, min(0.95, s.slant))
+        return poly([(0, 0), (1 - k, 0), (1, 1), (k, 1)])
+    if mode == 'TRAPEZOID':
+        k = max(0.0, min(1.0, s.top_width)) / 2
+        return poly([(0, 0), (1, 0), (0.5 + k, 1), (0.5 - k, 1)])
+    if mode == 'HEART':
+        return [{"co": m(*co), "h_in": m(*hi), "h_out": m(*ho), "smooth": sm} for co, hi, ho, sm in _HEART]
+    if mode == 'CROSS':
+        cx, cy = x0 + w / 2, y0 + h / 2
+        p, q = t / 2, t / 2
+        co = [(cx - p, y0), (cx + p, y0), (cx + p, cy - q), (x0 + w, cy - q), (x0 + w, cy + q), (cx + p, cy + q),
+              (cx + p, y0 + h), (cx - p, y0 + h), (cx - p, cy + q), (x0, cy + q), (x0, cy - q), (cx - p, cy - q)]
+        return [_corner(c) for c in co]
+    if mode == 'L_SHAPE':
+        co = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + ty), (x0 + tx, y0 + ty), (x0 + tx, y0 + h), (x0, y0 + h)]
+        return [_corner(c) for c in co]
+    if mode == 'T_SHAPE':
+        cx = x0 + w / 2
+        co = [(x0, y0 + h), (x0, y0 + h - t), (cx - t / 2, y0 + h - t), (cx - t / 2, y0), (cx + t / 2, y0),
+              (cx + t / 2, y0 + h - t), (x0 + w, y0 + h - t), (x0 + w, y0 + h)]
+        return [_corner(c) for c in co]
+    if mode == 'CHANNEL':
+        co = [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0 + w - t, y0 + h), (x0 + w - t, y0 + t),
+              (x0 + t, y0 + t), (x0 + t, y0 + h), (x0, y0 + h)]
+        return [_corner(c) for c in co]
+    if mode == 'CHEVRON':
+        tx = math.copysign(min(abs(w) * 0.9, t), w)
+        co = [(x0, y0), (x0 + tx, y0), (x0 + w, y0 + h / 2), (x0 + tx, y0 + h), (x0, y0 + h),
+              (x0 + w - tx, y0 + h / 2)]
+        return [_corner(c) for c in co]
+    return []
+
+
+def radial_shape(mode, c, r, ang, s):
+    """Points for a shape grown out from centre c to radius r, turned to face angle `ang`."""
+    if r < 1e-9:
+        return []
+    if mode == 'CIRCLE':
+        return circle_points(c, r)
+    if mode == 'SEMICIRCLE':
+        return semicircle_points(c, r, ang)
+    if mode == 'POLYGON':
+        return polygon_points(c, r, ang, s.sides)
+    if mode == 'STAR':
+        return star_points(c, r, ang, s.star_points, s.star_inner)
+    if mode == 'GEAR':
+        return gear_points(c, r, ang, s.teeth, s.tooth_depth)
+    if mode == 'FLOWER':
+        return flower_points(c, r, ang, s.petals, s.petal_depth)
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
 
+# mode: (name, icon, how it's drawn, count setting, amount setting, tooltip).
+# OUTLINE is clicked out point by point, BOX goes corner to corner, RADIAL from the
+# centre out, ARROW from tail to tip. Ids are stable (saved in files), the order is the menu's.
+SHAPES = {
+    'OUTLINE': ("Outline", 'IPO_BEZIER', 'OUTLINE', None, None, "Click out corners, drag for curves (P)"),
+    'RECT': ("Rectangle", 'MESH_PLANE', 'BOX', None, None, "Corner to corner, Shift for a square (R)"),
+    'ROUNDED': ("Rounded Rectangle", 'META_PLANE', 'BOX', None, "corner_radius", "A rectangle with round corners"),
+    'SLOT': ("Slot", 'META_CAPSULE', 'BOX', None, None, "A rectangle with fully round ends (a pill)"),
+    'ELLIPSE': ("Ellipse", 'MESH_UVSPHERE', 'BOX', None, None, "An oval filling the box, Shift for a circle"),
+    'TRIANGLE': ("Triangle", 'MARKER', 'BOX', None, None, "A triangle standing in the box"),
+    'RIGHT_TRIANGLE': ("Right Triangle", 'MOD_TRIANGULATE', 'BOX', None, None,
+                       "A triangle with its square corner where you start"),
+    'DIAMOND': ("Diamond", 'DECORATE_KEYFRAME', 'BOX', None, None, "Corners at the middle of each side"),
+    'PARALLELOGRAM': ("Parallelogram", 'MOD_LATTICE', 'BOX', None, "slant", "A slanted rectangle"),
+    'TRAPEZOID': ("Trapezoid", 'MESH_CONE', 'BOX', None, "top_width", "Narrower at the top"),
+    'CROSS': ("Cross", 'ADD', 'BOX', None, "thickness", "A plus sign"),
+    'L_SHAPE': ("L Bracket", 'MOD_EDGESPLIT', 'BOX', None, "thickness", "An L, its corner where you start"),
+    'T_SHAPE': ("T Section", 'SORT_ASC', 'BOX', None, "thickness", "A T, bar along the top"),
+    'CHANNEL': ("Channel", 'SNAP_PEEL_OBJECT', 'BOX', None, "thickness", "A U, open at the top"),
+    'CHEVRON': ("Chevron", 'FORWARD', 'BOX', None, "thickness", "A > pointing the way you drag"),
+    'HEART': ("Heart", 'FUND', 'BOX', None, None, "A heart in the box"),
+    'CIRCLE': ("Circle", 'MESH_CIRCLE', 'RADIAL', None, None, "Centre, then radius (C)"),
+    'SEMICIRCLE': ("Semicircle", 'SPHERECURVE', 'RADIAL', None, None, "Half a circle, round side towards the mouse"),
+    'POLYGON': ("Polygon", 'SEQ_CHROMA_SCOPE', 'RADIAL', "sides", None, "Any number of sides (wheel)"),
+    'STAR': ("Star", 'SOLO_ON', 'RADIAL', "star_points", "star_inner", "Points (wheel) and depth (Shift wheel)"),
+    'GEAR': ("Cog", 'PREFERENCES', 'RADIAL', "teeth", "tooth_depth", "A gear: teeth (wheel), depth (Shift wheel)"),
+    'FLOWER': ("Flower", 'OUTLINER_OB_FORCE_FIELD', 'RADIAL', "petals", "petal_depth",
+               "Round petals (wheel), depth (Shift wheel)"),
+    'ARROW': ("Arrow", 'SORT_DESC', 'ARROW', None, "arrow_shaft", "Tail to tip"),
+}
+SHAPE_ITEMS = tuple((k, v[0], v[5], v[1], i) for i, (k, v) in enumerate(SHAPES.items()))
+COUNT_LABEL = {"sides": "sides", "star_points": "points", "teeth": "teeth", "petals": "petals"}
+AMOUNT_LABEL = {"corner_radius": "corner", "slant": "slant", "top_width": "top", "thickness": "thickness",
+                "star_inner": "inner", "tooth_depth": "depth", "petal_depth": "depth", "arrow_shaft": "shaft"}
+
+
+def shape_family(mode):
+    return SHAPES.get(mode, SHAPES['OUTLINE'])[2]
+
+
 class ShapeDrawSettings(bpy.types.PropertyGroup):
     mode: EnumProperty(
         name="Shape", default='OUTLINE',
-        description="What a click draws (switch while drawing with P, R and C)",
-        items=(('OUTLINE', "Outline", "Click out corners, drag for curves (P)", 'IPO_BEZIER', 0),
-               ('RECT', "Rectangle", "Drag from corner to corner, Shift for a square (R)", 'MESH_PLANE', 1),
-               ('CIRCLE', "Circle", "Click the centre, drag out the radius (C)", 'MESH_CIRCLE', 2)))
+        description="What a click draws (Q for the list while the tool is active; P, R and C for the basics)",
+        items=SHAPE_ITEMS)
+    # shape options (mouse wheel / Shift+wheel change them while sizing a shape)
+    sides: IntProperty(name="Sides", default=6, min=3, max=128)
+    star_points: IntProperty(name="Points", default=5, min=3, max=128)
+    teeth: IntProperty(name="Teeth", default=12, min=3, max=256)
+    petals: IntProperty(name="Petals", default=6, min=3, max=64)
+    star_inner: FloatProperty(name="Inner", description="Inner radius, as a share of the outer one",
+                              default=0.5, min=0.05, max=0.95, subtype='FACTOR')
+    tooth_depth: FloatProperty(name="Depth", description="Tooth depth, as a share of the radius",
+                               default=0.2, min=0.02, max=0.9, subtype='FACTOR')
+    petal_depth: FloatProperty(name="Depth", description="How deep the dips between petals go",
+                               default=0.35, min=0.05, max=0.95, subtype='FACTOR')
+    thickness: FloatProperty(name="Thickness", description="Arm thickness, as a share of the box's short side",
+                             default=0.33, min=0.02, max=0.98, subtype='FACTOR')
+    slant: FloatProperty(name="Slant", default=0.25, min=0.0, max=0.95, subtype='FACTOR')
+    top_width: FloatProperty(name="Top Width", default=0.5, min=0.0, max=1.0, subtype='FACTOR')
+    arrow_shaft: FloatProperty(name="Shaft", description="Shaft width, as a share of the head",
+                               default=0.4, min=0.05, max=0.95, subtype='FACTOR')
+    corner_radius: FloatProperty(name="Corner Radius", default=0.25, min=0.0, soft_max=5.0,
+                                 subtype='DISTANCE', unit='LENGTH')
+    snap_geometry: BoolProperty(
+        name="Snap to Geometry",
+        description="Snap to the corners, edge middles and edges of the face you're drawing on "
+                    "(Ctrl turns it off with the grid)",
+        default=True)
     snap_step: FloatProperty(
         name="Grid Step", description="Snap points and height to this step (hold Ctrl to draw freely)",
         default=0.25, min=0.0, soft_max=10.0, subtype='DISTANCE', unit='LENGTH')
@@ -334,7 +693,20 @@ def plane_frame(origin, normal, xaxis):
     return m
 
 
-def build_mesh(name, samples, height, free_edges_only=False):
+def extrude_rings(height, taper=1.0, symmetric=False):
+    """The (z, scale) outlines a shape is built from, bottom to top.
+
+    Plain: the drawing at 0 and the top at `height`. Both ways: `height` out to
+    either side, the drawing in the middle. Taper scales the far end(s)."""
+    h = abs(height) if symmetric else height
+    if symmetric:
+        if abs(taper - 1.0) < 1e-6:
+            return [(-h, 1.0), (h, 1.0)]
+        return [(-h, taper), (0.0, 1.0), (h, taper)]
+    return [(0.0, 1.0), (h, taper)]
+
+
+def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetric=False):
     """samples: deduped [(xy, is_control, smooth)], already shifted to the origin.
 
     Shading comes from face flags: caps and straight walls are flat, curved
@@ -345,6 +717,9 @@ def build_mesh(name, samples, height, free_edges_only=False):
     With free_edges_only, also writes a bevel_weight_edge attribute (base rim
     0, top rim and corners 1, curved walls 0) for a Bevel modifier limited by
     weight, so the edges on the drawing surface stay sharp.
+
+    taper scales the far end about the origin (0 comes to a point: a cone or
+    pyramid); symmetric pulls the shape out both ways from the drawing.
     """
     poly = [s[0] for s in samples]
     if signed_area(poly) < 0:  # make the cap wind counter-clockwise (+Z normal)
@@ -352,43 +727,69 @@ def build_mesh(name, samples, height, free_edges_only=False):
         poly = poly[::-1]
     n = len(samples)
     bm = bmesh.new()
-    bottom = [bm.verts.new((x, y, 0.0)) for x, y in poly]
     if abs(height) < 1e-6:
-        f = bm.faces.new(bottom)
+        f = bm.faces.new([bm.verts.new((x, y, 0.0)) for x, y in poly])
         f.smooth = False
     else:
-        top = [bm.verts.new((x, y, height)) for x, y in poly]
-        cap_top = bm.faces.new(top)
-        cap_bot = bm.faces.new(bottom[::-1])
-        cap_top.smooth = cap_bot.smooth = False
+        taper = max(0.0, taper)
+        # Pulled downwards: build bottom-up all the same, so the normals face out.
+        rings = sorted(extrude_rings(height, taper, symmetric), key=lambda zs: zs[0])
+        levels = []
+        for z, sc in rings:
+            if sc < 1e-4:
+                levels.append(bm.verts.new((0.0, 0.0, z)))  # comes to a point
+            else:
+                levels.append([bm.verts.new((x * sc, y * sc, z)) for x, y in poly])
         # Wall i runs from sample i to i+1; it's curved unless both ends are
         # control points (curved segments always have samples in between).
         curved = [not (samples[i][1] and samples[(i + 1) % n][1]) for i in range(n)]
-        for i in range(n):
-            j = (i + 1) % n
-            side = bm.faces.new((bottom[i], bottom[j], top[j], top[i]))
-            side.smooth = curved[i]
         corner = [samples[i][1] and not samples[i][2] for i in range(n)]
-        for i in range(n):
-            if corner[i] and curved[i] and curved[i - 1]:
-                e = bm.edges.get((bottom[i], top[i]))
+        caps = []  # (z, face)
+        for k, lv in enumerate(levels):
+            if isinstance(lv, list) and k in (0, len(levels) - 1):
+                cap = bm.faces.new(lv if k else lv[::-1])
+                cap.smooth = False
+                caps.append((rings[k][0], cap))
+        walls_up = []
+        for lo, hi in zip(levels, levels[1:], strict=False):
+            for i in range(n):
+                j = (i + 1) % n
+                if isinstance(lo, list) and isinstance(hi, list):
+                    side = bm.faces.new((lo[i], lo[j], hi[j], hi[i]))
+                elif isinstance(lo, list):
+                    side = bm.faces.new((lo[i], lo[j], hi))
+                elif isinstance(hi, list):
+                    side = bm.faces.new((lo, hi[j], hi[i]))
+                else:
+                    continue
+                side.smooth = curved[i]
+            if isinstance(lo, list) and isinstance(hi, list):
+                walls_up.append((lo, hi))
+        for lo, hi in walls_up:
+            for i in range(n):
+                if corner[i] and curved[i] and curved[i - 1]:
+                    e = bm.edges.get((lo[i], hi[i]))
+                    if e is not None:
+                        e.smooth = False
+        if len(levels) == 3 and isinstance(levels[1], list):  # the fold in a tapered both-ways shape
+            for i in range(n):
+                e = bm.edges.get((levels[1][i], levels[1][(i + 1) % n]))
                 if e is not None:
                     e.smooth = False
         if free_edges_only:
             weight = bm.edges.layers.float.new("bevel_weight_edge")
-            for e in cap_top.edges:
-                e[weight] = 1.0
-            for i in range(n):
-                e = bm.edges.get((bottom[i], top[i]))
-                if e is not None and corner[i]:
-                    e[weight] = 1.0
-        if height < 0:
-            bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+            for z, cap in caps:  # the cap on the drawing surface stays sharp
+                if symmetric or abs(z) > 1e-9:
+                    for e in cap.edges:
+                        e[weight] = 1.0
+            for lo, hi in walls_up:
+                for i in range(n):
+                    e = bm.edges.get((lo[i], hi[i]))
+                    if e is not None and corner[i]:
+                        e[weight] = 1.0
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
-    # Straight segments between corners should shade flat: a side quad whose
-    # both vertical edges are sharp ends up flat-looking anyway.
     return me
 
 
@@ -478,7 +879,8 @@ def join_into(context, obj, target):
 OUTLINE_KEY = "shape_draw"
 
 
-def store_outline(ob, points, height, output, resolution, free_only, bevel, bevel_segments, base_z, cut):
+def store_outline(ob, points, height, output, resolution, free_only, bevel, bevel_segments, base_z, cut,
+                  taper=1.0, symmetric=False):
     """Save what built `ob`, in the object's own local XY plane (z = base_z)."""
     flat = []
     for q in points:
@@ -488,6 +890,7 @@ def store_outline(ob, points, height, output, resolution, free_only, bevel, beve
         "version": 1, "points": flat, "height": float(height), "output": output,
         "resolution": int(resolution), "free_only": bool(free_only), "bevel": float(bevel),
         "bevel_segments": int(bevel_segments), "base_z": float(base_z), "cut": bool(cut),
+        "taper": float(taper), "symmetric": bool(symmetric),
     }
 
 
@@ -503,6 +906,8 @@ def load_outline(ob):
         x, y, ix, iy, ox, oy, sm = flat[i:i + 7]
         pts.append({"co": (x, y), "h_in": (ix, iy), "h_out": (ox, oy), "smooth": sm > 0.5})
     d["points"] = pts
+    d.setdefault("taper", 1.0)  # outlines saved by 0.2
+    d["symmetric"] = bool(d.get("symmetric", False))
     return d
 
 
@@ -528,12 +933,14 @@ def rebuild_from_outline(ob, d):
     old = ob.data
     pts = d["points"]
     if d["output"] == 'CURVE':
-        new = build_curve(old.name, pts, d["height"], d["bevel"], d["bevel_segments"], d["resolution"])
+        h = d["height"] * (2 if d.get("symmetric") else 1)
+        new = build_curve(old.name, pts, h, d["bevel"], d["bevel_segments"], d["resolution"])
     else:
         samples = dedupe_ring(sample_outline(pts, d["resolution"]))
         if len(samples) < 3:
             return None
-        new = build_mesh(old.name, samples, d["height"], free_edges_only=d["free_only"])
+        new = build_mesh(old.name, samples, d["height"], free_edges_only=d["free_only"],
+                         taper=d.get("taper", 1.0), symmetric=d.get("symmetric", False))
     for mat in old.materials:
         new.materials.append(mat)
     ob.data = new
@@ -659,6 +1066,26 @@ def _draw_points(coords, color, size=8.0):
     batch.draw(sh)
 
 
+COL_SNAP = (0.3, 0.95, 1.0, 1.0)
+SNAP_SIZE = {'VERT': 13.0, 'MID': 11.0, 'EDGE': 9.0}
+
+
+def _draw_snap(world, kind):
+    """A ring marking a snap to the face's geometry: bigger for corners than for edges."""
+    size = SNAP_SIZE.get(kind, 9.0)
+    _draw_points([world], COL_SNAP, size)
+    _draw_points([world], (0.0, 0.0, 0.0, 0.9), size - 4.0)
+    _draw_points([world], COL_SNAP, 4.0 if kind == 'EDGE' else 5.0)
+
+
+def _draw_hover(world, snap_kind):
+    """Where the next click goes: the usual dot, or a snap marker on face geometry."""
+    if snap_kind:
+        _draw_snap(world, snap_kind)
+    else:
+        _draw_points([world], COL_LINE, 7.0)
+
+
 # ---------------------------------------------------------------------------
 # Operator
 # ---------------------------------------------------------------------------
@@ -679,17 +1106,48 @@ CLOSE_PX = 14.0
 DRAG_PX = 6.0
 
 DRAW_HINT = ("Click: corner   Drag: curve   Type: edge length   Click first point / Enter: close   "
-             "Shift: 15°   Ctrl: no snap   Backspace: undo point   R / C: rectangle / circle   Esc: cancel")
-RECT_HINT = ("Click or drag: corner to corner   Shift: square   Ctrl: no snap   "
-             "Backspace: start again   P / C: outline / circle   Esc: cancel")
-CIRCLE_HINT = ("Click: centre, then click or drag: radius   Type: exact radius   Ctrl: no snap   "
-               "Backspace: start again   P / R: outline / rectangle   Esc: cancel")
-MODE_HINTS = {'OUTLINE': DRAW_HINT, 'RECT': RECT_HINT, 'CIRCLE': CIRCLE_HINT}
+             "Shift: 15°   Ctrl: no snap   Backspace: undo point   Q: shapes   Esc: cancel")
+BOX_HINT = ("Click or drag: corner to corner   Shift: square   Ctrl: no snap   "
+            "Backspace: start again   Q: shapes   Esc: cancel")
+RADIAL_HINT = ("Click: centre, then click or drag: size   Type: exact radius   Shift: upright   Ctrl: no snap   "
+               "Backspace: start again   Q: shapes   Esc: cancel")
+ARROW_HINT = ("Click: tail, then click or drag: tip   Type: exact length   Shift: 15°   Ctrl: no snap   "
+              "Backspace: start again   Q: shapes   Esc: cancel")
+_FAMILY_HINT = {'OUTLINE': DRAW_HINT, 'BOX': BOX_HINT, 'RADIAL': RADIAL_HINT, 'ARROW': ARROW_HINT}
+
+
+def _mode_hint(mode):
+    name, _icon, family, count, amount, _tip = SHAPES[mode]
+    extra = []
+    if count:
+        extra.append(f"Wheel / + -: {COUNT_LABEL[count]}")
+    if amount:
+        extra.append(f"{'Shift+wheel' if count else 'Wheel'} / [ ]: {AMOUNT_LABEL[amount]}")
+    hint = _FAMILY_HINT[family]
+    return hint.replace("   Q: shapes", "   " + "   ".join(extra) + "   Q: shapes") if extra else hint
+
+
+MODE_HINTS = {m: _mode_hint(m) for m in SHAPES}
 MODE_KEYS = {'P': 'OUTLINE', 'R': 'RECT', 'C': 'CIRCLE'}
 LENGTH_HINT = ("Typing a length: aim with the mouse   Click / Enter: place point   "
                "Shift: 15°   Backspace: edit   Esc: stop typing")
-EXTRUDE_HINT = ("Move: height   Type: exact height   Click / Enter: finish   "
-                "Ctrl: no snap   RMB: back to drawing   Esc: cancel")
+EXTRUDE_HINT = ("Move: height   Type: exact height   Click / Enter: finish   B: both ways   "
+                "Wheel / [ ]: taper   Ctrl: no snap   RMB: back to drawing   Esc: cancel")
+SNAP_PX = 12.0
+
+
+def option_key(event):
+    """('COUNT' / 'AMOUNT', +1 / -1) for the keys that change a shape's options, else (None, 0).
+
+    Wheel and + - change the count (sides, teeth...), Shift+wheel and [ ] the amount."""
+    t = event.type
+    if event.value != 'PRESS':
+        return None, 0
+    if t in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE'}:
+        return ('AMOUNT' if event.shift else 'COUNT'), (1 if t == 'WHEELUPMOUSE' else -1)
+    return {'EQUAL': ('COUNT', 1), 'NUMPAD_PLUS': ('COUNT', 1), 'MINUS': ('COUNT', -1),
+            'NUMPAD_MINUS': ('COUNT', -1), 'RIGHT_BRACKET': ('AMOUNT', 1),
+            'LEFT_BRACKET': ('AMOUNT', -1)}.get(t, (None, 0))
 
 
 class VIEW3D_OT_shape_draw(bpy.types.Operator):
@@ -699,6 +1157,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     height: FloatProperty(name="Height", default=1.0, subtype='DISTANCE', unit='LENGTH')
+    symmetric: BoolProperty(name="Both Ways",
+                            description="Pull the shape out to both sides of the drawing (B while extruding)",
+                            default=False)
+    taper: FloatProperty(name="Taper", description="Size of the far end (0 comes to a point; wheel while extruding)",
+                         default=1.0, min=0.0, soft_max=2.0, max=10.0, subtype='FACTOR')
     output: EnumProperty(
         name="Result", default='MESH',
         items=(('MESH', "Mesh", "A solid mesh"),
@@ -744,6 +1207,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         col.row().prop(self, "attach", expand=True)
         layout.prop(self, "height")
         row = layout.row()
+        row.active = self.attach != 'CUT' or target is None
+        row.prop(self, "symmetric")
+        row = layout.row()
+        row.active = self.output == 'MESH' or (self.attach in {'JOIN', 'CUT'} and target is not None)
+        row.prop(self, "taper", slider=True)
+        row = layout.row()
         row.active = self.attach not in {'JOIN', 'CUT'} or target is None
         row.prop(self, "output")
         if self._has_curves():  # only an outline with curved edges has anything to smooth
@@ -787,6 +1256,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             attach = 'PARENT'
         output = 'MESH' if attach in {'JOIN', 'CUT'} else self.output
         height = self.height
+        symmetric = self.symmetric and attach != 'CUT'  # a cut always goes into the surface
         lift = 0.0
         if attach == 'CUT':
             # Always cut inwards, and start the cutter a hair outside the surface
@@ -798,13 +1268,13 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if output == 'CURVE':
             local_pts = [{"co": shift(p["co"]), "h_in": shift(p["h_in"]),
                           "h_out": shift(p["h_out"]), "smooth": p["smooth"]} for p in pts]
-            data = build_curve(name, local_pts, self.height, self.bevel,
+            data = build_curve(name, local_pts, self.height * (2 if symmetric else 1), self.bevel,
                                self.bevel_segments, self.resolution)
-            # Curve extrusion is symmetric, so lift it by half the height.
-            mat = frame @ Matrix.Translation((cx, cy, self.height * 0.5))
+            # Curve extrusion is symmetric, so lift it by half the height (unless that's the point).
+            mat = frame @ Matrix.Translation((cx, cy, 0.0 if symmetric else self.height * 0.5))
         else:
             data = build_mesh(name, [(shift(s[0]), s[1], s[2]) for s in samples], height,
-                              free_edges_only=self.bevel_free_only)
+                              free_edges_only=self.bevel_free_only, taper=self.taper, symmetric=symmetric)
             mat = frame @ Matrix.Translation((cx, cy, lift))
 
         obj = bpy.data.objects.new(name, data)
@@ -816,7 +1286,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             curve = output == 'CURVE'
             store_outline(obj, local_pts, self.height if curve else height, output, self.resolution,
                           self.bevel_free_only, self.bevel, self.bevel_segments,
-                          -self.height * 0.5 if curve else 0.0, attach == 'CUT')
+                          -self.height * 0.5 if curve and not symmetric else 0.0, attach == 'CUT',
+                          self.taper, symmetric)
         if output == 'MESH' and self.bevel > 0 and abs(height) > 1e-6:
             mod = obj.modifiers.new("Bevel", 'BEVEL')
             mod.width = self.bevel
@@ -925,7 +1396,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         y = n.cross(x)
         return o + x * xy[0] + y * xy[1]
 
-    def _mouse_local(self, context, mouse, event, plane=None):
+    def _mouse_local(self, context, mouse, event, plane=None, snap=True):
         o, n, _x = plane or self.plane
         origin, direction = self._ray(context, mouse)
         hit = geometry.intersect_line_plane(origin, origin + direction, o, n)
@@ -933,9 +1404,45 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return None
         xy = self._to_local(hit, plane)
         s = self._settings(context)
-        if s.use_snap and not event.ctrl:
+        if snap and s.use_snap and not event.ctrl:
             xy = (snap_value(xy[0], s.snap_step), snap_value(xy[1], s.snap_step))
         return xy
+
+    def _geo_snap(self, context, event, raw, plane, face):
+        """The face's corner, edge middle or edge nearest the mouse (in plane xy), or None.
+
+        Sets self.snap_kind ('VERT' / 'MID' / 'EDGE') for the marker."""
+        self.snap_kind = None
+        if raw is None or not face or event.ctrl or not self._settings(context).snap_geometry:
+            return None
+        m = Vector((event.mouse_region_x, event.mouse_region_y))
+        verts = [self._to_local(v, plane) for v in face]
+        n = len(verts)
+        mids = [_lerp(verts[i], verts[(i + 1) % n], 0.5) for i in range(n)]
+        best, best_d = None, SNAP_PX
+        for kind, cands in (('VERT', verts), ('MID', mids)):
+            for xy in cands:
+                px = self._to_px(context, self._to_world(xy, plane))
+                if px is not None and (px - m).length < best_d:
+                    best, best_d, self.snap_kind = xy, (px - m).length, kind
+            if best is not None:  # a corner beats a middle that's a bit closer
+                return best
+        best_d = SNAP_PX * 0.75
+        s = self._settings(context)
+        ref = (snap_value(raw[0], s.snap_step), snap_value(raw[1], s.snap_step)) if s.use_snap else raw
+        for i in range(n):
+            a, b = verts[i], verts[(i + 1) % n]
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            ln = dx * dx + dy * dy
+            if ln < 1e-18:
+                continue
+            # slide along the edge in grid steps when the grid is on
+            u = max(0.0, min(1.0, ((ref[0] - a[0]) * dx + (ref[1] - a[1]) * dy) / ln))
+            xy = (a[0] + dx * u, a[1] + dy * u)
+            px = self._to_px(context, self._to_world(xy, plane))
+            if px is not None and (px - m).length < best_d:
+                best, best_d, self.snap_kind = xy, (px - m).length, 'EDGE'
+        return best
 
     def _to_px(self, context, world):
         return view3d_utils.location_3d_to_region_2d(context.region, context.region_data, world)
@@ -953,10 +1460,14 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             plane = self.plane
         else:
             plane, self.hover_face, self.hover_target = self._pick_plane(context, mouse)
+        self.axis = None
+        raw = self._mouse_local(context, mouse, event, plane, snap=False)
+        geo = self._geo_snap(context, event, raw, plane, self.locked_face if self.plane else self.hover_face)
+        if geo is not None:
+            return geo, plane  # exactly on the face's geometry: no grid or axis lock on top
         xy = self._mouse_local(context, mouse, event, plane)
         if xy is None:
             return None, plane
-        self.axis = None
         if self.mode != 'OUTLINE':
             return xy, plane
         if event.shift and self.pts:
@@ -1025,6 +1536,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.locked_target = ""
         self.q_anchor = None
         self.q_end = None
+        self.q_tip = None
         self.len_typed = ""
         context.area.header_text_set(None)
         context.workspace.status_text_set(MODE_HINTS[self.mode])
@@ -1038,8 +1550,22 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             r = max(s.snap_step, snap_value(r, s.snap_step))
         return r
 
+    def _quick_angle(self, context, event):
+        """Which way a radial shape faces: at the mouse, in 15° steps while snapping, up with Shift."""
+        if event.shift:
+            return math.pi / 2
+        dx, dy = self.q_end[0] - self.q_anchor[0], self.q_end[1] - self.q_anchor[1]
+        if math.hypot(dx, dy) < 1e-9:
+            return math.pi / 2
+        ang = math.atan2(dy, dx)
+        s = self._settings(context)
+        if s.use_snap and not event.ctrl and self.snap_kind is None:
+            step = math.radians(15.0)
+            ang = round(ang / step) * step
+        return ang
+
     def _quick_update(self, context, event):
-        """Rebuild the rectangle / circle from the anchor and the mouse."""
+        """Rebuild the quick shape from the anchor and the mouse."""
         xy, plane = self._hover_point(context, event)
         if self.q_anchor is None:
             self.hover, self.hover_plane = xy, plane
@@ -1049,10 +1575,48 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.q_end = xy
         if self.q_end is None:
             return
-        if self.mode == 'RECT':
-            self.pts = rect_points(self.q_anchor, self.q_end, square=event.shift)
+        s = self._settings(context)
+        family = shape_family(self.mode)
+        if family == 'BOX':
+            self.q_square = event.shift
+            self.pts = box_shape(self.mode, self.q_anchor, self.q_end, s, square=event.shift)
+        elif family == 'ARROW':
+            tip = self.q_end
+            if event.shift:
+                tip = snap_angle(self.q_anchor, tip)
+            if self.len_typed:
+                tip = point_at_length(self.q_anchor, tip, self._quick_radius(context, event))
+            self.q_tip = tip
+            self.pts = arrow_points(self.q_anchor, tip, s.arrow_shaft)
         else:
-            self.pts = circle_points(self.q_anchor, self._quick_radius(context, event))
+            r = self._quick_radius(context, event)
+            ang = self._quick_angle(context, event)
+            self.q_tip = _polar(self.q_anchor, r, ang)
+            self.pts = radial_shape(self.mode, self.q_anchor, r, ang, s)
+
+    def _adjust_shape(self, context, event, which, step):
+        """Wheel / + - / [ ]: change the shape's count or amount setting by one step."""
+        _name, _icon, _family, count, amount, _tip = SHAPES[self.mode]
+        prop = (count or amount) if which == 'COUNT' else amount  # one option: the wheel drives it
+        if prop is None:
+            return False
+        s = self._settings(context)
+        if prop == count:
+            setattr(s, prop, getattr(s, prop) + step)
+            shown = f"{getattr(s, prop)} {COUNT_LABEL[prop]}"
+        elif prop == "corner_radius":
+            inc = s.snap_step if s.snap_step > 0 else 0.05
+            s.corner_radius = max(0.0, snap_value(s.corner_radius + inc * step, inc))
+            shown = f"corner {format_length(context, s.corner_radius)}"
+        else:
+            setattr(s, prop, round(getattr(s, prop) + 0.05 * step, 3))
+            shown = f"{AMOUNT_LABEL[prop]} {round(getattr(s, prop) * 100)}%"
+        context.area.header_text_set(f"{SHAPES[self.mode][0]}: {shown}")
+        self._quick_update(context, event)
+        return True
+
+    def _typed_what(self):
+        return "Length" if shape_family(self.mode) == 'ARROW' else "Radius"
 
     def _quick_valid(self):
         if len(self.pts) < 3:
@@ -1094,14 +1658,15 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 self._quick_update(context, event)
                 if self._quick_valid():
                     self._start_extrude(context, event)
-        elif v == 'PRESS' and t in NUM_KEYS and self.mode == 'CIRCLE' and self.q_anchor is not None:
+        elif (v == 'PRESS' and t in NUM_KEYS and shape_family(self.mode) in {'RADIAL', 'ARROW'}
+              and self.q_anchor is not None):
             if not (NUM_KEYS[t] == '.' and '.' in self.len_typed):
                 self.len_typed += NUM_KEYS[t]
-                context.area.header_text_set(f"Radius: {typed_label(context, self.len_typed)[:-1]}")
+                context.area.header_text_set(f"{self._typed_what()}: {typed_label(context, self.len_typed)[:-1]}")
                 self._quick_update(context, event)
         elif v == 'PRESS' and t == 'BACK_SPACE' and self.len_typed:
             self.len_typed = self.len_typed[:-1]
-            context.area.header_text_set(f"Radius: {typed_label(context, self.len_typed)[:-1]}"
+            context.area.header_text_set(f"{self._typed_what()}: {typed_label(context, self.len_typed)[:-1]}"
                                          if self.len_typed else None)
             self._quick_update(context, event)
         elif v == 'PRESS' and (t == 'BACK_SPACE' or (t == 'Z' and event.ctrl)):
@@ -1175,6 +1740,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         _IDLE.clear()
         self.q_anchor = None
         self.q_end = None
+        self.q_tip = None
+        self.q_square = False
+        self.snap_kind = None
+        self.cur_taper = 1.0       # every new shape starts straight and one way
+        self.cur_symmetric = False
 
         args = (context,)
         self._h3d = bpy.types.SpaceView3D.draw_handler_add(self._draw_3d, args, 'WINDOW', 'POST_VIEW')
@@ -1261,6 +1831,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         o, n, x = self.plane
         self.plane_origin, self.plane_normal, self.plane_xaxis = o, n, x
         self.height = self.cur_height
+        self.symmetric = self.cur_symmetric
+        self.taper = self.cur_taper
         self.target = self.locked_target
         return self.execute(context)
 
@@ -1275,7 +1847,26 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         context.area.tag_redraw()
         t, v = event.type, event.value
 
+        # Picked from the Q menu (or the header) while drawing
+        if self.stage == 'DRAW' and self._settings(context).mode != self.mode:
+            self._set_mode(context, self._settings(context).mode)
+            if self.mode == 'OUTLINE':
+                self._refresh_hover(context, event)
+            else:
+                self._quick_update(context, event)
+
+        which, step = option_key(event)
+        if which and self.stage == 'EXTRUDE':
+            if t not in {'MINUS', 'NUMPAD_MINUS', 'EQUAL', 'NUMPAD_PLUS'}:  # - flips a typed height
+                self.cur_taper = max(0.0, round(self.cur_taper + 0.1 * step, 3))
+                return {'RUNNING_MODAL'}
+        elif which and self.stage == 'DRAW' and self.q_anchor is not None and self.mode != 'OUTLINE':
+            if self._adjust_shape(context, event, which, step):
+                return {'RUNNING_MODAL'}
+
         typing_len = self.stage == 'DRAW' and bool(self.len_typed)
+        if self.stage == 'DRAW' and t == 'Q' and v == 'PRESS' and not typing_len and not self.lmb_down:
+            return {'PASS_THROUGH'}  # the tool's Q opens the shapes menu
         if t in NAV_EVENTS or (t.startswith('NUMPAD_') and self.stage == 'DRAW'
                                and t != 'NUMPAD_ENTER' and not (typing_len and t in NUM_KEYS)):
             return {'PASS_THROUGH'}
@@ -1351,10 +1942,18 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self._update_height(context, event)
         elif t in {'LEFT_CTRL', 'RIGHT_CTRL'}:
             self._update_height(context, event)
+        elif v == 'PRESS' and t == 'B':
+            if self.attach == 'CUT' and self.locked_target:
+                self.report({'INFO'}, "A cut always goes one way, into the surface")
+            else:
+                self.cur_symmetric = not self.cur_symmetric
 
         if self.stage == 'EXTRUDE':
             shown = typed_label(context, self.typed)[:-1] if self.typed else format_length(context, self.cur_height)
-            context.area.header_text_set(f"Height: {shown}")
+            extra = "   Both ways" if self.cur_symmetric else ""
+            if abs(self.cur_taper - 1.0) > 1e-6:
+                extra += f"   Taper: {round(self.cur_taper * 100)}%"
+            context.area.header_text_set(f"Height: {shown}{extra}")
         return {'RUNNING_MODAL'}
 
     # -- viewport overlay ------------------------------------------------
@@ -1471,10 +2070,17 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 for i in range(len(ring)):
                     loop += [ring[i], ring[(i + 1) % len(ring)]]
                 _draw_lines(loop, COL_LINE, 2.5)                                    # the drawn shape
-                _draw_lines([p + h_vec for p in loop], COL_LINE_SOFT, 1.5)          # where it ends up
-                verts = [(w, w + h_vec) for s, w in zip(samples, ring, strict=True) if s[1]]
-                _draw_dashed(context, verts, COL_LINE_SOFT, 1.5)                    # the pull, per corner
                 base = self._to_world(self.anchor_xy, plane)
+                as_mesh = self.output == 'MESH' or (self.locked_target and self.attach in {'JOIN', 'CUT'})
+                taper = self.cur_taper if as_mesh else 1.0  # curves don't taper
+                for sign in ((1, -1) if self.cur_symmetric else (1,)):
+                    far = lambda w, sign=sign: base + (w - base) * taper + h_vec * sign  # noqa: E731
+                    _draw_lines([far(p) for p in loop], COL_LINE_SOFT, 1.5)         # where it ends up
+                    corners = [w for s, w in zip(samples, ring, strict=True) if s[1]] or ring[::8]
+                    # A cog or star has dozens of corners: a few guides read better than a cage
+                    corners = corners[::max(1, math.ceil(len(corners) / 16))]
+                    verts = [(w, far(w)) for w in corners]
+                    _draw_dashed(context, verts, COL_LINE_SOFT, 1.5)                # the pull, per corner
                 _draw_dashed(context, [(base, base + h_vec)], COL_ARROW, 2.0, 9.0, 5.0)  # the arrow's shaft
             elif self.mode != 'OUTLINE':  # quick shapes are always closed
                 loop = []
@@ -1499,11 +2105,13 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
         if self.stage == 'DRAW' and self.mode != 'OUTLINE':
             if self.q_anchor is not None:
-                if self.mode == 'CIRCLE' and self.pts:
-                    _draw_lines([to_w(self.q_anchor), to_w(self.pts[0]["co"])], COL_LINE_SOFT, 1.5)
+                if shape_family(self.mode) == 'RADIAL' and self.pts and self.q_tip is not None:
+                    _draw_lines([to_w(self.q_anchor), to_w(self.q_tip)], COL_LINE_SOFT, 1.5)
                 _draw_points([to_w(self.q_anchor)], COL_FIRST, 9.0)
+                if self.q_end is not None and self.snap_kind:
+                    _draw_snap(to_w(self.q_end), self.snap_kind)
             elif self.hover is not None:
-                _draw_points([to_w(self.hover)], COL_LINE, 7.0)
+                _draw_hover(to_w(self.hover), self.snap_kind)
         elif self.stage == 'DRAW':
             # handles
             hl = []
@@ -1519,7 +2127,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             if self.pts:
                 _draw_points([to_w(self.pts[0]["co"])], COL_FIRST, 13.0 if self.closing else 9.0)
             if self.hover is not None and not self.closing and not self.lmb_down:
-                _draw_points([to_w(self.hover)], COL_LINE, 7.0)
+                _draw_hover(to_w(self.hover), self.snap_kind)
 
     def _draw_lengths(self, context):
         """Length label at the middle of every edge, the one being drawn brightest."""
@@ -1533,11 +2141,15 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         edges = [(i, i + 1) for i in range(len(pts) - 1)]
         if len(pts) >= 3:
             edges.append((len(pts) - 1, 0))  # closing edge
-        if self.mode == 'CIRCLE':
+        family = shape_family(self.mode)
+        if family in {'RADIAL', 'ARROW'}:
             self._draw_radius(context, plane)
+            self._draw_option_label(context, plane)
             return
-        if self.mode == 'RECT':
-            edges, live = [(0, 1), (1, 2)], False  # width and height once each
+        if family == 'BOX':
+            self._draw_box_size(context, plane)
+            self._draw_option_label(context, plane)
+            return
         font = 0
         blf.enable(font, blf.SHADOW)
         blf.shadow(font, 3, 0, 0, 0, 0.9)
@@ -1568,24 +2180,61 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         finally:
             blf.disable(font, blf.SHADOW)
 
+    @staticmethod
+    def _label(px, text, size=15, col=(1.0, 1.0, 1.0, 1.0), dy=6):
+        font = 0
+        blf.enable(font, blf.SHADOW)
+        blf.shadow(font, 3, 0, 0, 0, 0.9)
+        blf.size(font, size)
+        w, _h = blf.dimensions(font, text)
+        blf.color(font, *col)
+        blf.position(font, px.x - w / 2, px.y + dy, 0)
+        blf.draw(font, text)
+        blf.disable(font, blf.SHADOW)
+
     def _draw_radius(self, context, plane):
-        if self.q_anchor is None or not self.pts:
+        if self.q_anchor is None or not self.pts or self.q_tip is None:
             return
-        a, b = self.q_anchor, self.pts[0]["co"]
+        a, b = self.q_anchor, self.q_tip
         px = self._to_px(context, self._to_world(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), plane))
         if px is None:
             return
         r = math.dist(a, b)
-        text = f"r {typed_label(context, self.len_typed)}" if self.len_typed else f"r {format_length(context, r)}"
-        font = 0
-        blf.enable(font, blf.SHADOW)
-        blf.shadow(font, 3, 0, 0, 0, 0.9)
-        blf.size(font, 15)
-        w, _h = blf.dimensions(font, text)
-        blf.color(font, *((1.0, 0.85, 0.3, 1.0) if self.len_typed else (1.0, 1.0, 1.0, 1.0)))
-        blf.position(font, px.x - w / 2, px.y + 6, 0)
-        blf.draw(font, text)
-        blf.disable(font, blf.SHADOW)
+        sym = "" if shape_family(self.mode) == 'ARROW' else "r "
+        text = f"{sym}{typed_label(context, self.len_typed)}" if self.len_typed else \
+            f"{sym}{format_length(context, r)}"
+        self._label(px, text, col=(1.0, 0.85, 0.3, 1.0) if self.len_typed else (1.0, 1.0, 1.0, 1.0))
+
+    def _draw_box_size(self, context, plane):
+        """Width under the box, height beside it."""
+        if self.q_anchor is None or self.q_end is None or not self.pts:
+            return
+        x0, y0, w, h = box_frame(self.q_anchor, self.q_end, square=self.q_square)
+        x1, y1 = x0 + w, y0 + h
+        for xy, value in (((x0 + x1) / 2, y0), x1 - x0), ((x1, (y0 + y1) / 2), y1 - y0):
+            if value < 1e-6:
+                continue
+            px = self._to_px(context, self._to_world(xy, plane))
+            if px is not None:
+                self._label(px, format_length(context, value), size=13, col=(1.0, 0.85, 0.6, 0.95))
+
+    def _draw_option_label(self, context, plane):
+        """The shape's count / amount by the mouse (6 sides, 12 teeth...)."""
+        _n, _i, _f, count, amount, _t = SHAPES[self.mode]
+        if self.q_anchor is None or not self.pts or not (count or amount):
+            return
+        s = self._settings(context)
+        bits = []
+        if count:
+            bits.append(f"{getattr(s, count)} {COUNT_LABEL[count]}")
+        if amount == "corner_radius":
+            bits.append(f"corner {format_length(context, s.corner_radius)}")
+        elif amount:
+            bits.append(f"{AMOUNT_LABEL[amount]} {round(getattr(s, amount) * 100)}%")
+        anchor = self.q_tip if self.q_tip is not None else self.q_end
+        px = self._to_px(context, self._to_world(anchor, plane)) if anchor is not None else None
+        if px is not None:
+            self._label(px, "   ".join(bits), size=13, col=(0.55, 0.85, 1.0, 1.0), dy=-26)
 
     def _draw_2d(self, context):
         try:
@@ -1614,6 +2263,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 batch_for_shader(sh, 'TRIS', {"pos": [(v.x, v.y) for v in head]}).draw(sh)
                 gpu.state.blend_set('NONE')
             text = typed_label(context, self.typed) if self.typed else format_length(context, self.cur_height)
+            if self.cur_symmetric:
+                text = "± " + text
+            if abs(self.cur_taper - 1.0) > 1e-6:
+                text += f"   taper {round(self.cur_taper * 100)}%"
             font = 0
             blf.size(font, 16)
             w, h = blf.dimensions(font, text)
@@ -1634,15 +2287,45 @@ class VIEW3D_OT_shape_draw_mode(bpy.types.Operator):
     bl_label = "Draw Shape: Choose Shape"
     bl_options = {'INTERNAL'}
 
-    mode: EnumProperty(items=(('OUTLINE', "Outline", ""), ('RECT', "Rectangle", ""), ('CIRCLE', "Circle", "")))
+    mode: EnumProperty(items=SHAPE_ITEMS)
+
+    @classmethod
+    def description(cls, context, props):
+        return SHAPES[props.mode][5] if props else cls.__doc__
 
     def execute(self, context):
         context.scene.shape_draw.mode = self.mode
-        names = {'OUTLINE': "Outline", 'RECT': "Rectangle", 'CIRCLE': "Circle"}
-        self.report({'INFO'}, f"Draw Shape: {names[self.mode]}")
+        self.report({'INFO'}, f"Draw Shape: {SHAPES[self.mode][0]}")
         for area in context.screen.areas:
             area.tag_redraw()
         return {'FINISHED'}
+
+
+# Menu layout: (column title, modes)
+SHAPE_MENU = (
+    ("Basic", ('OUTLINE', 'RECT', 'ROUNDED', 'SLOT', 'CIRCLE', 'ELLIPSE', 'SEMICIRCLE')),
+    ("Angles", ('TRIANGLE', 'RIGHT_TRIANGLE', 'DIAMOND', 'PARALLELOGRAM', 'TRAPEZOID', 'POLYGON')),
+    ("Profiles", ('L_SHAPE', 'T_SHAPE', 'CHANNEL', 'CROSS')),
+    ("Fun", ('STAR', 'GEAR', 'FLOWER', 'HEART', 'ARROW', 'CHEVRON')),
+)
+
+
+class VIEW3D_MT_shape_draw_shapes(bpy.types.Menu):
+    """Every shape the Draw Shape tool can draw"""
+    bl_idname = "VIEW3D_MT_shape_draw_shapes"
+    bl_label = "Shapes"
+
+    def draw(self, context):
+        row = self.layout.row()
+        current = context.scene.shape_draw.mode
+        for title, modes in SHAPE_MENU:
+            col = row.column()
+            col.label(text=title)
+            for m in modes:
+                name, icon = SHAPES[m][0], SHAPES[m][1]
+                op = col.operator(VIEW3D_OT_shape_draw_mode.bl_idname, text=name, icon=icon,
+                                  depress=(m == current))
+                op.mode = m
 
 
 _RUNNING = [False]  # a Shape Draw modal is drawing its own overlay
@@ -1661,10 +2344,12 @@ class _IdleHover:
         self.pts, self.plane, self.hover, self.hover_plane = [], None, None, None
         self.hover_face, self.locked_face, self.hover_target = None, None, None
         self.stage, self.mode, self.axis = 'DRAW', 'OUTLINE', None
+        self.snap_kind = None
 
 
 for _name in ("_settings", "_ray", "_pick_plane", "_face_coords", "_make_plane", "_to_local",
-              "_to_world", "_mouse_local", "_hover_point", "_draw_grid", "_draw_face_highlight"):
+              "_to_world", "_to_px", "_mouse_local", "_geo_snap", "_hover_point", "_draw_grid",
+              "_draw_face_highlight"):
     setattr(_IdleHover, _name, VIEW3D_OT_shape_draw.__dict__[_name])
 
 _IDLE = _IdleHover()
@@ -1709,7 +2394,7 @@ def _draw_idle():
         _IDLE._draw_grid(context)
         _IDLE._draw_face_highlight()
         if _IDLE.hover is not None:
-            _draw_points([_IDLE._to_world(_IDLE.hover, _IDLE.hover_plane)], COL_LINE, 7.0)
+            _draw_hover(_IDLE._to_world(_IDLE.hover, _IDLE.hover_plane), _IDLE.snap_kind)
     except Exception as exc:
         print("Shape Draw hover overlay error:", exc)
     finally:
@@ -1721,9 +2406,12 @@ _IDLE_HANDLE = [None]
 
 
 EDIT_HINT = ("Drag: move point / handle   Click edge: add point   V / double-click: corner or curve   "
-             "X: delete point   H: height   Ctrl: no snap   Enter: done   Esc: cancel")
-HEIGHT_HINT = ("Move up / down: height   Type: exact height   Click / Enter: back to the outline   "
-               "Ctrl: no snap   Esc: cancel")
+             "F: round corner (all with none under the mouse)   X: delete point   H: height   "
+             "Ctrl: no snap   Enter: done   Esc: cancel")
+HEIGHT_HINT = ("Move up / down: height   Type: exact height   B: both ways   Wheel / [ ]: taper   "
+               "Click / Enter: back to the outline   Ctrl: no snap   Esc: cancel")
+FILLET_HINT = ("Move: corner radius   Type: exact radius   Click / Enter: round it   Ctrl: no snap   "
+               "RMB: leave it sharp   Esc: cancel")
 PICK_PX = 10.0
 
 
@@ -1835,10 +2523,43 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
             h = -abs(h)
         old_h = self.d["height"]
         self.d["height"] = h
-        if self.d["output"] == 'CURVE':
+        if self.d["output"] == 'CURVE' and not self.d["symmetric"]:
             # The curve sits around its middle: move the object so the base stays put.
             self.ob.matrix_basis = self.ob.matrix_basis @ Matrix.Translation((0, 0, (h - old_h) * 0.5))
             self.d["base_z"] = -h * 0.5
+
+    def _set_symmetric(self, on):
+        if self.d["cut"] or on == self.d["symmetric"]:
+            return
+        self.d["symmetric"] = on
+        if self.d["output"] == 'CURVE':  # the curve's middle moves onto / off the drawing
+            h = self.d["height"]
+            self.ob.matrix_basis = self.ob.matrix_basis @ Matrix.Translation((0, 0, -h * 0.5 if on else h * 0.5))
+            self.d["base_z"] = 0.0 if on else -h * 0.5
+
+    def _fillet_targets(self):
+        """Corners F rounds: the one under the mouse, or every sharp one."""
+        n = len(self.pts)
+        ok = [i for i in range(n) if can_fillet(self.pts[i - 1], self.pts[i], self.pts[(i + 1) % n])]
+        if self.hover is not None and self.hover[0] == 'POINT':
+            return {self.hover[1]} & set(ok)
+        return set(ok)
+
+    def _update_fillet(self, context, event):
+        if self.typed:
+            r = parse_length(context, self.typed)
+            if r is None:
+                return
+        else:
+            xy = self._mouse_xy(context, event, snap=False)
+            if xy is None:
+                return
+            r = math.dist(xy, self.fillet_from)
+            st = context.scene.shape_draw
+            if st.use_snap and not event.ctrl and st.snap_step > 0:
+                r = snap_value(r, st.snap_step)
+        self.fillet_r = max(0.0, r)
+        self.pts = fillet_points(self.fillet_base, self.fillet_r, only=self.fillet_idx)
 
     def _toggle_smooth(self, i):
         n = len(self.pts)
@@ -1910,7 +2631,7 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
         if keep:
             store_outline(self.ob, self.pts, self.d["height"], self.d["output"], self.d["resolution"],
                           self.d["free_only"], self.d["bevel"], self.d["bevel_segments"],
-                          self.d["base_z"], self.d["cut"])
+                          self.d["base_z"], self.d["cut"], self.d["taper"], self.d["symmetric"])
             if self.ob.data is not self.original_data and self.original_data.users == 0:
                 if isinstance(self.original_data, bpy.types.Mesh):
                     bpy.data.meshes.remove(self.original_data)
@@ -1949,12 +2670,53 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
     def _modal(self, context, event):
         context.area.tag_redraw()
         t, v = event.type, event.value
+        which, step = option_key(event)
+        if which and self.stage == 'HEIGHT' and t not in {'MINUS', 'NUMPAD_MINUS', 'EQUAL', 'NUMPAD_PLUS'}:
+            if self.d["output"] == 'MESH':
+                self.d["taper"] = max(0.0, round(self.d["taper"] + 0.1 * step, 3))
+                self._rebuild()
+            else:
+                self.report({'INFO'}, "Taper works on mesh shapes")
+            return {'RUNNING_MODAL'}
         if t in NAV_EVENTS:
             return {'PASS_THROUGH'}
         if t == 'ESC' and v == 'PRESS':
             return self._end(context, keep=False)
 
+        if self.stage == 'FILLET':
+            if t == 'MOUSEMOVE' or t in {'LEFT_CTRL', 'RIGHT_CTRL'}:
+                if not self.typed:
+                    self._update_fillet(context, event)
+            elif v == 'PRESS' and t in NUM_KEYS:
+                if not (NUM_KEYS[t] == '.' and '.' in self.typed):
+                    self.typed += NUM_KEYS[t]
+                    self._update_fillet(context, event)
+            elif v == 'PRESS' and t == 'BACK_SPACE':
+                self.typed = self.typed[:-1]
+                self._update_fillet(context, event)
+            elif v == 'PRESS' and t in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER', 'SPACE', 'RIGHTMOUSE'}:
+                if t == 'RIGHTMOUSE':
+                    self.pts = [dict(q) for q in self.fillet_base]
+                self.stage = 'EDIT'
+                self.typed = ""
+                self.hover = None
+                self._rebuild()
+                context.area.header_text_set(None)
+                context.workspace.status_text_set(EDIT_HINT)
+                return {'RUNNING_MODAL'}
+            shown = typed_label(context, self.typed)[:-1] if self.typed else format_length(context, self.fillet_r)
+            many = len(self.fillet_idx)
+            context.area.header_text_set(f"Corner radius: {shown}" + (f"   ({many} corners)" if many > 1 else ""))
+            return {'RUNNING_MODAL'}
+
         if self.stage == 'HEIGHT':
+            if v == 'PRESS' and t == 'B':
+                if self.d["cut"]:
+                    self.report({'INFO'}, "A cut always goes one way, into the surface")
+                else:
+                    self._set_symmetric(not self.d["symmetric"])
+                    self._rebuild()
+                return {'RUNNING_MODAL'}
             st = context.scene.shape_draw
             if t == 'MOUSEMOVE' or t in {'LEFT_CTRL', 'RIGHT_CTRL'}:
                 if not self.typed:
@@ -2039,6 +2801,18 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
             if self.hover is not None and self.hover[0] == 'POINT' and self._delete(self.hover[1]):
                 self.hover = None
                 self._rebuild()
+        elif v == 'PRESS' and t == 'F':
+            idx = self._fillet_targets()
+            if not idx:
+                self.report({'WARNING'}, "Rounding works on sharp corners between two straight edges")
+                return {'RUNNING_MODAL'}
+            self.fillet_base = [dict(q) for q in self.pts]
+            self.fillet_idx = idx
+            self.fillet_from = self._mouse_xy(context, event, snap=False) or (0.0, 0.0)
+            self.fillet_r = 0.0
+            self.typed = ""
+            self.stage = 'FILLET'
+            context.workspace.status_text_set(FILLET_HINT)
         elif v == 'PRESS' and t == 'H':
             self.stage = 'HEIGHT'
             self.h_start = self.d["height"]
@@ -2112,12 +2886,27 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
                     blf.color(font, 1.0, 0.85, 0.6, 0.9)
                     blf.position(font, px.x - w / 2, px.y + 6, 0)
                     blf.draw(font, text)
+            elif self.stage == 'FILLET':
+                m = self.fillet_from
+                px = self._to_px(context, m)
+                if px is not None:
+                    text = "r " + (typed_label(context, self.typed) if self.typed else
+                                   format_length(context, self.fillet_r))
+                    blf.size(font, 16)
+                    w, _h = blf.dimensions(font, text)
+                    blf.color(font, 1, 1, 1, 1)
+                    blf.position(font, px.x - w / 2, px.y + 14, 0)
+                    blf.draw(font, text)
             else:
                 c = bounds_center([q["co"] for q in self.pts])
                 px = self._to_px(context, c)
                 if px is not None:
                     text = typed_label(context, self.typed) if self.typed else \
                         format_length(context, abs(self.d["height"]))
+                    if self.d["symmetric"]:
+                        text = "± " + text
+                    if abs(self.d["taper"] - 1.0) > 1e-6:
+                        text += f"   taper {round(self.d['taper'] * 100)}%"
                     blf.size(font, 16)
                     w, _h = blf.dimensions(font, text)
                     blf.color(font, 1, 1, 1, 1)
@@ -2149,18 +2938,27 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         ("view3d.shape_draw_mode", {"type": 'P', "value": 'PRESS'}, {"properties": [("mode", 'OUTLINE')]}),
         ("view3d.shape_draw_mode", {"type": 'R', "value": 'PRESS'}, {"properties": [("mode", 'RECT')]}),
         ("view3d.shape_draw_mode", {"type": 'C', "value": 'PRESS'}, {"properties": [("mode", 'CIRCLE')]}),
+        ("wm.call_menu", {"type": 'Q', "value": 'PRESS'}, {"properties": [("name", "VIEW3D_MT_shape_draw_shapes")]}),
         # The grid / face highlight / snap dot before the first click (passes the event on)
         ("view3d.shape_draw_hover", {"type": 'MOUSEMOVE', "value": 'ANY', "any": True}, None),
     )
 
     def draw_settings(context, layout, tool):
         s = context.scene.shape_draw
-        layout.row(align=True).prop(s, "mode", expand=True, icon_only=True)
+        layout.prop(s, "mode", text="")
+        _n, _i, _f, count, amount, _t = SHAPES[s.mode]
+        if count or amount:
+            row = layout.row(align=True)
+            if count:
+                row.prop(s, count)
+            if amount:
+                row.prop(s, amount)
         row = layout.row(align=True)
         row.prop(s, "use_snap", text="", icon='SNAP_ON' if s.use_snap else 'SNAP_OFF')
         sub = row.row(align=True)
         sub.active = s.use_snap
         sub.prop(s, "snap_step", text="Step")
+        layout.prop(s, "snap_geometry", text="", icon='SNAP_VERTEX')
         layout.prop(s, "axis_lock")
         layout.prop(s, "on_surface")
         props = tool.operator_properties("view3d.shape_draw")
@@ -2183,7 +2981,7 @@ def menu_edit(self, context):
 
 
 _classes = (ShapeDrawSettings, ShapeDrawPoint, VIEW3D_OT_shape_draw, VIEW3D_OT_shape_draw_edit,
-            VIEW3D_OT_shape_draw_mode, VIEW3D_OT_shape_draw_hover)
+            VIEW3D_OT_shape_draw_mode, VIEW3D_OT_shape_draw_hover, VIEW3D_MT_shape_draw_shapes)
 
 
 def register():
