@@ -978,13 +978,11 @@ class SurfaceWrap:
             nmat = mw.inverted_safe().transposed().to_3x3()
             self.verts = [mw @ v.co for v in me.vertices]
             me.calc_loop_triangles()
-            try:
-                corner = [nmat @ cn.vector for cn in me.corner_normals]
-            except AttributeError:  # older Blender: per-vertex normals
-                vn = [nmat @ v.normal for v in me.vertices]
-                corner = [vn[lp.vertex_index] for lp in me.loops]
+            # Smooth vertex normals whatever the shading, so a flat-shaded ball still bends
+            # smoothly (its facets would make a wrapped shape zig-zag)
+            vn = [(nmat @ v.normal).normalized() for v in me.vertices]
             self.tris = [tuple(t.vertices) for t in me.loop_triangles]
-            self.tri_normals = [tuple(corner[i].normalized() for i in t.loops) for t in me.loop_triangles]
+            self.tri_normals = [tuple(vn[i] for i in t.vertices) for t in me.loop_triangles]
         finally:
             ob_eval.to_mesh_clear()
         if self.tris:
@@ -1123,11 +1121,14 @@ class SurfaceMap:
         """Does the surface bend around the anchor? (A flat face is drawn on flat, as always,
         so a shape that hangs over its edge isn't folded down the side.)"""
         r = max(self.step * 3, self.wrap.reach * 0.03)
+        tree = self.wrap.tree
+        n0 = tree.find_nearest(self.origin)[1]  # the faces' own normals: true flat or bent
         for k in range(8):
             a = k * math.pi / 4
-            _p, nrm = self.point(math.cos(a) * r, math.sin(a) * r)
+            pnt, _n = self.point(math.cos(a) * r, math.sin(a) * r)
+            nf = tree.find_nearest(pnt)[1]
             # a gentle bend; a sharp crease (a cube's edge next to the click) doesn't count
-            if 0.906 < nrm.dot(self.normal) < 0.99995:
+            if nf is not None and 0.906 < abs(nf.dot(n0)) < 0.99995:
                 return True
         return False
 
@@ -2570,7 +2571,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         pts2d = [p["co"] for p in self.pts]
         if self.hover is not None:
             pts2d.append(self.hover)
+        if getattr(self, "q_anchor", None) is not None and getattr(self, "q_end", None) is not None:
+            pts2d += [self.q_anchor, self.q_end]
         step = s.snap_step
+        if getattr(self, "smap", None) is not None and self.plane is not None:
+            self._draw_surface_grid(pts2d, step)
+            return
         if face:
             pts2d += [self._to_local(v, plane) for v in face]
             pad = step * 2
@@ -2597,6 +2603,42 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         alpha = 1.0 if self.plane else 0.6
         _draw_lines(minor, (1.0, 1.0, 1.0, 0.10 * alpha), 1.0)
         _draw_lines(major, (1.0, 1.0, 1.0, 0.25 * alpha), 1.0)
+
+    def _draw_surface_grid(self, pts2d, step):
+        """The snap grid laid over a curved surface: the lines bend round it with the shape."""
+        if not pts2d:
+            return
+        pad = step * 3
+        off = self.smap.wrap.reach * 0.002  # a hair off the surface, so it isn't hidden by it
+        xs = [p[0] for p in pts2d]
+        ys = [p[1] for p in pts2d]
+        x0, x1 = min(xs) - pad, max(xs) + pad
+        y0, y1 = min(ys) - pad, max(ys) + pad
+        mult = max(1, math.ceil(max(x1 - x0, y1 - y0) / step / 40))  # at most ~40 lines a side
+        g = step * mult
+        i0, i1 = math.floor(x0 / g), math.ceil(x1 / g)
+        j0, j1 = math.floor(y0 / g), math.ceil(y1 / g)
+        seg = max(i1 - i0, j1 - j0) * g / 40  # each line bends in ~40 pieces
+        minor, major = [], []
+
+        def line(a, b, out):
+            k = max(1, math.ceil(math.dist(a, b) / seg))
+            prev = self._pos(a, off)
+            for t in range(1, k + 1):
+                cur = self._pos(_lerp(a, b, t / k), off)
+                out += [prev, cur]
+                prev = cur
+
+        for i in range(i0, i1 + 1):
+            line((i * g, j0 * g), (i * g, j1 * g), major if i % 4 == 0 else minor)
+        for j in range(j0, j1 + 1):
+            line((i0 * g, j * g), (i1 * g, j * g), major if j % 4 == 0 else minor)
+        gpu.state.depth_test_set('LESS_EQUAL')  # only the side of the object you can see
+        try:
+            _draw_lines(minor, (1.0, 1.0, 1.0, 0.14), 1.0)
+            _draw_lines(major, (1.0, 1.0, 1.0, 0.35), 1.0)
+        finally:
+            gpu.state.depth_test_set('NONE')
 
     def _draw_face_highlight(self):
         """Outline the face the shape will be drawn on (hovered, then locked)."""
