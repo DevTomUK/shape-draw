@@ -9,7 +9,7 @@ import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK'):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -25,6 +25,7 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     f.attach, f.target = attach, target
     f.taper, f.symmetric = taper, symmetric
     f.wrap, f.wrap_detail, f.fillet, f.fillet_segments = wrap, 32, fillet, 4
+    f.wrap_method = method
     f.report = lambda lvl, msg: print("REPORT", lvl, msg)
     sd._point_dict = lambda p: {"co": p.co, "h_in": p.h_in, "h_out": p.h_out, "smooth": p.smooth}
     res = op_cls.execute(f, bpy.context)
@@ -441,19 +442,46 @@ assert min(r) > 1.98 and max(r) < 2.21 and manifold(ob)
 # the walk keeps distances along the surface, and coords() finds its way back
 wrap = sd.make_wrap(ball)
 smap = sd.SurfaceMap(wrap, Vector((0, 0, 2.0)), Vector((0, 0, 1)), Vector((1, 0, 0)))
-assert smap.ok and smap.curved()
+assert smap.ok and not smap.flat([(0.5, 0.0)])
 for du, dv in ((1.0, 0.0), (0.0, -2.5), (2.0, 1.5)):
     pnt, nrm = smap.point(du, dv)
     ang = math.acos(max(-1, min(1, pnt.z / pnt.length)))
     assert abs(ang * 2.0 - math.hypot(du, dv)) < 0.02, (du, dv, ang * 2)
     back = smap.coords(pnt)
     assert math.hypot(back[0] - du, back[1] - dv) < 1e-3, (du, dv, back)
-# a flat face isn't curved: shapes on it stay flat, even hanging over its edge
+# a shape on one flat face stays a light, flat mesh
 bpy.ops.mesh.primitive_cube_add(size=2, location=(10, 0, 0))
 cube = bpy.context.active_object
-cmap = sd.SurfaceMap(sd.make_wrap(cube), Vector((10, 0, 1)), Vector((0, 0, 1)), Vector((1, 0, 0)))
-assert cmap.ok and not cmap.curved()
-res, ob = run(sd.rect_points((-1.5, -0.5), (1.5, 0.5)), 0.3, target=cube.name, origin=(10, 0, 1))
+res, ob = run(sd.rect_points((-0.5, -0.5), (0.5, 0.5)), 0.3, target=cube.name, origin=(10, 0, 1))
 assert len(ob.data.vertices) == 8 and sd.load_outline(ob)["wrap_target"] == ""
+# ...but one hanging over the cube's edges folds down its sides, heights out from each face
+res, ob = run(sd.rect_points((-1.5, -0.5), (1.5, 0.5)), 0.3, target=cube.name, origin=(10, 0, 1))
+bpy.context.view_layer.update()
+co = [ob.matrix_world @ v.co for v in ob.data.vertices]
+print("CUBE_FOLD", len(co), round(min(v.x for v in co), 3), round(max(v.x for v in co), 3), round(min(v.z for v in co), 3))
+assert sd.load_outline(ob)["wrap_target"] == cube.name
+assert abs(min(v.x for v in co) - 8.7) < 0.02 and abs(max(v.x for v in co) - 11.3) < 0.02  # 0.3 out from the sides
+assert abs(min(v.z for v in co) - 0.5) < 0.03  # folded 0.5 down each side
+# from a cylinder's flat top over its rim and down its round side
+bpy.ops.mesh.primitive_cylinder_add(radius=1.0, depth=2.0, vertices=64, location=(20, 0, 0))
+cyl = bpy.context.active_object
+res, ob = run(sd.rect_points((-0.3, -0.3), (0.3, 1.5)), 0.1, target=cyl.name, origin=(20, 0, 1))
+bpy.context.view_layer.update()
+base = [ob.matrix_world @ v.co for v in ob.data.vertices]
+side = [v for v in base if v.z < 0.99]
+print("CYL_FOLD", len(side), side and round(min(v.z for v in side), 3))
+assert side and abs(min(v.z for v in side) - 0.5) < 0.05  # 0.5 past the rim (1.0) down the side
+assert all(math.hypot(v.x - 20, v.y) < 1.13 for v in base)
+# off a plane's open border a shape carries on flat (nothing to fold onto)
+bpy.ops.mesh.primitive_plane_add(size=2, location=(30, 0, 0))
+plane = bpy.context.active_object
+res, ob = run(sd.rect_points((-1.5, -0.5), (1.5, 0.5)), 0.2, target=plane.name, origin=(30, 0, 0))
+assert len(ob.data.vertices) == 8 and sd.load_outline(ob)["wrap_target"] == ""
+# Project: straight down, like before
+res, ob = run(sd.star_points((0, 0), 0.6, math.pi / 2, 5, 0.5), 0.2, target="Ball", origin=(0, 0, 2.0),
+              method='PROJECT')
+dp = sd.load_outline(ob)
+r = radii(ob)
+assert dp["wrap_method"] == 'PROJECT' and abs(min(r) - 2.0) < 0.02 and abs(max(r) - 2.2) < 0.02
 
 print("ALL_OK")

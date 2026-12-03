@@ -450,6 +450,7 @@ def gear_wheel():
     s = bpy.context.scene.shape_draw
     s.mode, s.teeth, s.tooth_depth = 'GEAR', 12, 0.2
     tool_props().attach = 'OFF'
+    tool_props().wrap = False  # it lands half over the rim of the big disc from the mm test
     state["names"] = {o.name for o in bpy.data.objects}
     c = px(6, 6)
     move(c)
@@ -472,6 +473,7 @@ def gear_check():
     check("cog: wheel added 3 teeth", s.teeth == 15, s.teeth)
     check("cog: Shift+wheel deepened the teeth", abs(s.tooth_depth - 0.25) < 1e-6, s.tooth_depth)
     check("cog: 15 teeth built (4 points each)", d is not None and len(d["points"]) == 60, d and len(d["points"]))
+    tool_props().wrap = True
     check("cog: radius 1, height 0.5", ob is not None and abs(ob.dimensions.z - 0.5) < 1e-3
           and abs(max(ob.dimensions.x, ob.dimensions.y) - 2.0) < 0.05, ob and dims(ob))
 

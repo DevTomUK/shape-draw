@@ -147,4 +147,9 @@ assert sd.option_key(ev('WHEELUPMOUSE')) == ('COUNT', 1)
 assert sd.option_key(ev('WHEELDOWNMOUSE', True)) == ('AMOUNT', -1)
 assert sd.option_key(ev('LEFT_BRACKET')) == ('AMOUNT', -1) and sd.option_key(ev('NUMPAD_PLUS')) == ('COUNT', 1)
 assert sd.option_key(ev('A')) == (None, 0) and sd.option_key(ev('EQUAL', value='RELEASE')) == (None, 0)
+# crossing edges
+assert sd.ring_crossings([(0, 0), (1, 0), (1, 1), (0, 1)]) == set()
+assert sd.ring_crossings([(0, 0), (1, 1), (1, 0), (0, 1)]) == {0, 2}  # a bow tie
+assert sd.ring_crossings([(0, 0), (2, 0), (1, 1), (1, -1)], closed=False) == {0, 2}
+assert len(sd.resample_ring([((0, 0), True, False), ((4, 0), True, False)], 1.0, closed=False)) == 5
 print("SMOKE_OK")

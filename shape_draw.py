@@ -725,7 +725,7 @@ def extrude_rings(height, taper=1.0, symmetric=False, fillet=0.0, segments=4, si
     return rings
 
 
-def resample_ring(samples, spacing):
+def resample_ring(samples, spacing, closed=True):
     """Extra points along edges longer than `spacing`, so a wrapped shape can bend."""
     if spacing <= 0:
         return list(samples)
@@ -734,6 +734,8 @@ def resample_ring(samples, spacing):
     for i in range(n):
         a, b = samples[i], samples[(i + 1) % n]
         out.append(a)
+        if not closed and i == n - 1:
+            break
         k = math.ceil(math.dist(a[0], b[0]) / spacing)
         for j in range(1, k):
             out.append((_lerp(a[0], b[0], j / k), True, True))  # flat wall, not a corner
@@ -958,6 +960,33 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
     return me
 
 
+SMOOTH_COS = math.cos(math.radians(30.0))
+
+
+def edge_aware_normals(me, nmat):
+    """Per triangle corner: the normal smoothed over the faces round that corner that meet
+    it at under 30 degrees (Blender's Smooth by Angle rule), whatever the shading. A ball,
+    flat-shaded or not, bends smoothly; a cube's faces stay flat right up to their edges."""
+    pn = [(nmat @ q.normal).normalized() for q in me.polygons]
+    area = [q.area for q in me.polygons]
+    around = [[] for _v in me.vertices]
+    for q in me.polygons:
+        for v in q.vertices:
+            around[v].append(q.index)
+    out = []
+    for t in me.loop_triangles:
+        n0 = pn[t.polygon_index]
+        corners = []
+        for v in t.vertices:
+            acc = Vector((0.0, 0.0, 0.0))
+            for q in around[v]:
+                if pn[q].dot(n0) > SMOOTH_COS:
+                    acc += pn[q] * max(area[q], 1e-12)
+            corners.append(acc.normalized() if acc.length > 1e-12 else n0.copy())
+        out.append(tuple(corners))
+    return out
+
+
 class SurfaceWrap:
     """Projects points from a shape's drawing plane onto another object's surface.
 
@@ -978,11 +1007,8 @@ class SurfaceWrap:
             nmat = mw.inverted_safe().transposed().to_3x3()
             self.verts = [mw @ v.co for v in me.vertices]
             me.calc_loop_triangles()
-            # Smooth vertex normals whatever the shading, so a flat-shaded ball still bends
-            # smoothly (its facets would make a wrapped shape zig-zag)
-            vn = [(nmat @ v.normal).normalized() for v in me.vertices]
             self.tris = [tuple(t.vertices) for t in me.loop_triangles]
-            self.tri_normals = [tuple(vn[i] for i in t.vertices) for t in me.loop_triangles]
+            self.tri_normals = edge_aware_normals(me, nmat)
         finally:
             ob_eval.to_mesh_clear()
         if self.tris:
@@ -1005,8 +1031,8 @@ class SurfaceWrap:
         loc, nor, idx = best[:3]
         return loc, self.normal_at(loc, nor, idx, n)
 
-    def normal_at(self, loc, nor, idx, ref):
-        """The surface's smooth (interpolated) normal at loc on triangle idx, on ref's side."""
+    def normal_at(self, loc, nor, idx, ref=None):
+        """The surface's smooth (interpolated) normal at loc on triangle idx (on ref's side, if given)."""
         a, b, c = (self.verts[i] for i in self.tris[idx])
         na, nb, nc = self.tri_normals[idx]
         w = geometry.barycentric_transform(loc, a, b, c, Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
@@ -1014,11 +1040,11 @@ class SurfaceWrap:
         if normal.length < 1e-9:
             normal = nor.copy()
         normal.normalize()
-        if normal.dot(ref) < 0:
+        if ref is not None and normal.dot(ref) < 0:
             normal = -normal
         return normal
 
-    def nearest(self, p, ref):
+    def nearest(self, p, ref=None):
         """(point, smooth normal) of the surface closest to p, or None."""
         if self.tree is None:
             return None
@@ -1060,18 +1086,28 @@ class SurfaceMap:
     instead of sliding off past its edge, the way a sticker would. `coords` goes back the
     other way, so a click anywhere on the surface lands exactly where it was clicked."""
 
-    def __init__(self, wrap, anchor, n, xaxis):
+    def __init__(self, wrap, anchor, n, xaxis, method='WALK'):
         self.wrap = wrap
+        self.method = method
         self.ok = False
         self.cache = {}
+        self.sign = 1.0
         if wrap is None or wrap.tree is None:
             return
         n = Vector(n).normalized()
-        hit = wrap.surface(Vector(anchor), n) or wrap.nearest(Vector(anchor), n)
-        if hit is None:
-            return
-        self.origin, self.normal = hit
+        anchor = Vector(anchor)
         x = Vector(xaxis)
+        if method == 'PROJECT':  # straight down along the drawing's normal, from its plane
+            self.origin, self.normal = anchor, n
+        else:
+            hit = wrap.surface(anchor, n) or wrap.nearest(anchor, n)
+            if hit is None:
+                return
+            self.origin, self.normal = hit
+            raw = wrap.nearest(self.origin)
+            # Which side of the surface the drawing is on: settled here once, not step by step
+            # (at a square edge the next face's normal is side-on and could flip either way)
+            self.sign = 1.0 if raw is None or raw[1].dot(self.normal) >= 0 else -1.0
         tu = x - self.normal * x.dot(self.normal)
         if tu.length < 1e-9:
             tu = self.normal.orthogonal()
@@ -1081,26 +1117,63 @@ class SurfaceMap:
         self.ok = True
 
     def walk(self, du, dv):
-        """(point, normal, u axis, v axis) after walking (du, dv) over the surface."""
+        """(point, normal, u axis, v axis) after walking (du, dv) over the surface.
+
+        Steps stretch out on flat ground and shrink round bends and over edges; off an open
+        edge (a plane's border) it carries on straight, flat, the way it would hang off."""
         p, nrm, fu, fv = self.origin, self.normal, self.tu, self.tv
         dist = math.hypot(du, dv)
         if dist < 1e-12:
             return p, nrm, fu, fv
         d = (fu * du + fv * dv) / dist
-        steps = max(1, min(200, math.ceil(dist / self.step)))
-        h = dist / steps
-        for _ in range(steps):
-            hit = self.wrap.nearest(p + d * h, nrm)
-            if hit is None:
-                return p + d * h * steps, nrm, fu, fv
+        left = dist
+        h = min(self.step * 4, dist)
+        for _guard in range(4000):
+            if left <= 1e-12:
+                break
+            hh = min(h, left)
+            q = p + d * hh
+            hit = self._near(q)
+            if hit is None or (hit[0] - q).length > hh * 1.5:
+                p, left = q, left - hh  # off the object: straight on
+                continue
             loc, nn = hit
+            c = nn.dot(nrm)
+            if c >= 0.9995 and (loc - q).length > hh * 0.05:
+                # Pulled back sideways onto the same flat face: that's its edge. A fold (a rim,
+                # a cube's edge) has surface just past and below it; an open edge has none.
+                probe = q - nrm * hh
+                below = self._near(probe)
+                if below is not None and (below[0] - probe).length < hh * 1.2 and below[1].dot(nrm) < 0.9995:
+                    if hh > self.step * 1.01:
+                        h = max(hh * 0.5, self.step)  # come up to the edge in small steps
+                        continue
+                    rot = nrm.rotation_difference(below[1])  # over the edge and on down the next face
+                    d, fu, fv = rot @ d, rot @ fu, rot @ fv
+                    d = d - below[1] * d.dot(below[1])
+                    if d.length > 1e-12:
+                        d.normalize()
+                    left -= min((loc - p).length, hh)
+                    p, nrm = loc, below[1]
+                    continue
+                p, left = q, left - hh  # off an open edge: carry on flat
+                continue
+            if c < 0.9995 and hh > self.step * 1.01:
+                h = max(hh * 0.5, self.step)  # a bend or an edge: take it in smaller steps
+                continue
             rot = nrm.rotation_difference(nn)  # carry the heading and the axes over the bend
             d, fu, fv = rot @ d, rot @ fu, rot @ fv
             d = d - nn * d.dot(nn)
             if d.length > 1e-12:
                 d.normalize()
-            p, nrm = loc, nn
+            p, nrm, left = loc, nn, left - hh
+            if c > 0.99999:
+                h = min(h * 2, dist)
         return p, nrm, fu, fv
+
+    def _near(self, q):
+        hit = self.wrap.nearest(q)
+        return None if hit is None else (hit[0], hit[1] * self.sign)
 
     def point(self, du, dv):
         """(point, normal) on the surface for drawing coordinates (du, dv) from the anchor."""
@@ -1109,7 +1182,11 @@ class SurfaceMap:
         if got is None:
             if len(self.cache) > 50000:
                 self.cache.clear()
-            got = self.walk(du, dv)[:2]
+            if self.method == 'PROJECT':
+                p = self.origin + self.tu * du + self.tv * dv
+                got = self.wrap.surface(p, self.normal) or (p, self.normal)
+            else:
+                got = self.walk(du, dv)[:2]
             self.cache[key] = got
         return got
 
@@ -1117,25 +1194,22 @@ class SurfaceMap:
         p, nrm = self.point(du, dv)
         return p + nrm * z
 
-    def curved(self):
-        """Does the surface bend around the anchor? (A flat face is drawn on flat, as always,
-        so a shape that hangs over its edge isn't folded down the side.)"""
-        r = max(self.step * 3, self.wrap.reach * 0.03)
-        tree = self.wrap.tree
-        n0 = tree.find_nearest(self.origin)[1]  # the faces' own normals: true flat or bent
-        for k in range(8):
-            a = k * math.pi / 4
-            pnt, _n = self.point(math.cos(a) * r, math.sin(a) * r)
-            nf = tree.find_nearest(pnt)[1]
-            # a gentle bend; a sharp crease (a cube's edge next to the click) doesn't count
-            if nf is not None and 0.906 < abs(nf.dot(n0)) < 0.99995:
-                return True
-        return False
+    def flat(self, uvs):
+        """Do all these points land on the drawing's own flat plane? Then the shape needn't
+        bend at all (it's on one flat face) and stays a light mesh."""
+        eps = max(self.wrap.reach * 1e-6, 1e-7)
+        for du, dv in uvs:
+            pnt, _n = self.point(du, dv)
+            if abs((pnt - self.origin).dot(self.normal)) > eps:
+                return False
+        return True
 
     def coords(self, world):
         """The drawing coordinates (du, dv) that walk to `world` (a point on the surface)."""
         rel = world - self.origin
         g = [rel.dot(self.tu), rel.dot(self.tv)]
+        if self.method == 'PROJECT':
+            return g[0], g[1]
         for _ in range(16):
             loc, _n, fu, fv = self.walk(*g)
             e = world - loc
@@ -1147,14 +1221,45 @@ class SurfaceMap:
         return g[0], g[1]
 
 
-def map_for(wrap, matrix, anchor, lift=0.0):
+def map_for(wrap, matrix, anchor, lift=0.0, method='WALK'):
     """The SurfaceMap for a shape object: anchored at local xy `anchor`, on its drawing plane."""
     if wrap is None or wrap.tree is None:
         return None
     m3 = matrix.to_3x3()
     n = (m3 @ Vector((0, 0, 1))).normalized()
-    smap = SurfaceMap(wrap, matrix @ Vector((anchor[0], anchor[1], 0.0)) - n * lift, n, m3 @ Vector((1, 0, 0)))
-    return smap if smap.ok and smap.curved() else None
+    smap = SurfaceMap(wrap, matrix @ Vector((anchor[0], anchor[1], 0.0)) - n * lift, n,
+                      m3 @ Vector((1, 0, 0)), method)
+    return smap if smap.ok else None
+
+
+def segments_cross(a, b, c, d):
+    """Do 2D segments a-b and c-d properly cross?"""
+    def side(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    d1, d2 = side(c, d, a), side(c, d, b)
+    d3, d4 = side(a, b, c), side(a, b, d)
+    return ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) and 0 not in (d1, d2, d3, d4)
+
+
+def ring_crossings(poly, closed=True):
+    """Indices of the edges of a 2D ring (edge i runs from point i to i+1) that cross another."""
+    n = len(poly)
+    m = n if closed else n - 1
+    out = set()
+    boxes = []
+    for i in range(m):
+        a, b = poly[i], poly[(i + 1) % n]
+        boxes.append((min(a[0], b[0]), max(a[0], b[0]), min(a[1], b[1]), max(a[1], b[1])))
+    for i in range(m):
+        for j in range(i + 2, m):
+            if closed and i == 0 and j == m - 1:
+                continue  # neighbours across the closing point
+            bi, bj = boxes[i], boxes[j]
+            if bi[1] < bj[0] or bj[1] < bi[0] or bi[3] < bj[2] or bj[3] < bi[2]:
+                continue
+            if segments_cross(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]):
+                out.update((i, j))
+    return out
 
 
 def wrap_mesh(me, matrix, smap, anchor, lift=0.0):
@@ -1288,10 +1393,12 @@ def store_outline(ob, points, height, output, resolution, free_only, bevel, beve
         "wrap_target": str(extra.get("wrap_target", "")), "wrap_detail": int(extra.get("wrap_detail", 32)),
         "lift": float(extra.get("lift", 0.0)), "sink": bool(extra.get("sink", False)),
         "wrap_anchor": [float(v) for v in extra.get("wrap_anchor", (0.0, 0.0))],
+        "wrap_method": str(extra.get("wrap_method", 'WALK')),
     }
 
 
-OUTLINE_EXTRA = ("fillet", "fillet_segments", "wrap_target", "wrap_detail", "lift", "sink", "wrap_anchor")
+OUTLINE_EXTRA = ("fillet", "fillet_segments", "wrap_target", "wrap_detail", "lift", "sink", "wrap_anchor",
+                 "wrap_method")
 
 
 def outline_extra(d):
@@ -1316,6 +1423,7 @@ def load_outline(ob):
                  ("sink", False)):
         d.setdefault(k, v)
     d["wrap_anchor"] = tuple(d.get("wrap_anchor", (0.0, 0.0)))
+    d.setdefault("wrap_method", 'WALK')
     return d
 
 
@@ -1372,7 +1480,8 @@ def rebuild_from_outline(ob, d, wrap=None, smap=None):
         if target is None:
             wrap = None
         if wrap is not None and smap is None:
-            smap = map_for(wrap, ob.matrix_world, d.get("wrap_anchor", (0.0, 0.0)), d.get("lift", 0.0))
+            smap = map_for(wrap, ob.matrix_world, d.get("wrap_anchor", (0.0, 0.0)), d.get("lift", 0.0),
+                           d.get("wrap_method", 'WALK'))
             if smap is None:
                 wrap = None
         spacing = wrap_spacing(pts, d.get("wrap_detail", 32)) if wrap is not None else 0.0
@@ -1455,6 +1564,7 @@ COL_POINT = (1.0, 1.0, 1.0, 1.0)
 COL_FIRST = (0.35, 1.0, 0.45, 1.0)
 COL_HANDLE = (0.55, 0.8, 1.0, 1.0)
 COL_ARROW = (1.0, 1.0, 1.0, 0.9)
+COL_CROSS = (1.0, 0.15, 0.15, 1.0)    # edges that cross: the mesh would overlap itself
 
 
 def _shader(name):
@@ -1613,6 +1723,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                        description="On a curved surface (a sphere, a cylinder...), wrap the shape round it like a "
                                    "sticker, and snap to its vertices",
                        default=True)
+    wrap_method: EnumProperty(
+        name="Wrap Method", default='WALK',
+        items=(('WALK', "Wrap", "Lay the shape over the surface like a sticker: round curves and over edges, "
+                                 "heights out from each face"),
+               ('PROJECT', "Project", "Shine the shape straight down onto the surface, like a projector: "
+                                       "best on lumpy, organic surfaces")))
     wrap_detail: IntProperty(name="Wrap Detail", description="How many points across the shape bend with the surface",
                              default=32, min=4, max=256)
     output: EnumProperty(
@@ -1677,6 +1793,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             row.active = as_mesh
             row.prop(self, "wrap")
             if self.wrap:
+                row = layout.row()
+                row.active = as_mesh
+                row.prop(self, "wrap_method", expand=True)
                 row = layout.row()
                 row.active = as_mesh
                 row.prop(self, "wrap_detail")
@@ -1752,7 +1871,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             else:
                 anchor = (0.0, 0.0)  # the shape's middle
             wrap = make_wrap(target) if self.wrap and target is not None else None
-            smap = map_for(wrap, mat, anchor, lift)  # None on a flat face: nothing to bend
+            method = getattr(self, "wrap_method", 'WALK')
+            smap = map_for(wrap, mat, anchor, lift, method)
+            if smap is not None:
+                edge = resample_ring(local, wrap_spacing_xy([q[0] for q in local], 24))
+                if smap.flat([(q[0][0] - anchor[0], q[0][1] - anchor[1]) for q in edge]):
+                    smap = None  # all on one flat face: nothing to bend, keep the mesh light
             wrap = wrap if smap is not None else None
             spacing = wrap_spacing_xy([q[0] for q in local], self.wrap_detail) if wrap is not None else 0.0
             data = build_mesh(name, local, height, free_edges_only=self.bevel_free_only, taper=self.taper,
@@ -1776,6 +1900,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                           self.taper, symmetric, fillet=self.fillet, fillet_segments=self.fillet_segments,
                           wrap_target="" if curve else wrapped_on, wrap_detail=self.wrap_detail, lift=lift,
                           wrap_anchor=(0.0, 0.0) if curve else anchor,
+                          wrap_method=getattr(self, "wrap_method", 'WALK'),
                           sink=target is not None)
         if output == 'MESH' and self.bevel > 0 and abs(height) > 1e-6:
             mod = obj.modifiers.new("Bevel", 'BEVEL')
@@ -1990,8 +2115,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             target = bpy.data.objects.get(self.locked_target)
             w = make_wrap(target) if target is not None else None
             if w is not None and w.tree is not None:
-                smap = SurfaceMap(w, self._to_world(xy), self.plane[1], self.plane[2])
-                if smap.ok and smap.curved():
+                smap = SurfaceMap(w, self._to_world(xy), self.plane[1], self.plane[2],
+                                  getattr(self, "wrap_method", 'WALK'))
+                if smap.ok:
                     self.wrapper, self.smap = w, smap
 
     def _lock_on_snap(self, xy):
@@ -2002,11 +2128,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return self._to_local(sw)
         return xy
 
-    def _wrap_samples(self, samples):
+    def _wrap_samples(self, samples, closed=True):
         """Extra points on long edges, so a wrapped preview follows the surface."""
         if getattr(self, "smap", None) is None or len(samples) < 2:
             return samples
-        return resample_ring(samples, wrap_spacing_xy([q[0] for q in samples], 48))
+        return resample_ring(samples, wrap_spacing_xy([q[0] for q in samples], 48), closed)
 
     def _near_first(self, context, mouse):
         if len(self.pts) < 3 and not (len(self.pts) == 2 and any(p["smooth"] for p in self.pts)):
@@ -2528,6 +2654,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             extra = "   Both ways" if self.cur_symmetric else ""
             if abs(self.cur_taper - 1.0) > 1e-6:
                 extra += f"   Taper: {round(self.cur_taper * 100)}%"
+            if getattr(self, "crossing", False):
+                extra += "   Red: edges cross, the mesh will overlap itself"
             context.area.header_text_set(f"Height: {shown}{extra}")
         return {'RUNNING_MODAL'}
 
@@ -2662,12 +2790,13 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         pts = self._preview_points()
         h = self.cur_height if self.stage == 'EXTRUDE' else 0.0
         to_w = lambda xy: self._pos(xy, 0.0, plane)  # noqa: E731
+        self.crossing = False
 
         if len(pts) >= 2:
             closed = self.stage == 'EXTRUDE' or len(pts) >= 3
             samples = self._wrap_samples(sample_outline(pts, 16, closed=True))
             ring = [to_w(s[0]) for s in samples]
-            open_samples = self._wrap_samples(sample_outline(pts, 16, closed=False))
+            open_samples = self._wrap_samples(sample_outline(pts, 16, closed=False), closed=False)
             open_line = [to_w(s[0]) for s in open_samples] + [to_w(pts[-1]["co"])]
 
             # translucent fill
@@ -2680,6 +2809,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 # Only the drawn shape is filled; while extruding, the rest is lines,
                 # so the shape stays readable instead of stacking up into a solid block.
                 _draw_tris(ring, list(tris), COL_FILL)
+                # edges that cross each other: the mesh would overlap itself
+                bad = ring_crossings([q[0] for q in samples]) if len(samples) <= 600 else set()
+                if bad:
+                    self.crossing = True
+                    n = len(ring)
+                    _draw_lines([w for i in bad for w in (ring[i], ring[(i + 1) % n])], COL_CROSS, 4.0)
 
             if self.stage == 'EXTRUDE':
                 loop = []
@@ -2701,6 +2836,17 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                     for i in range(len(top)):
                         top_loop += [top[i], top[(i + 1) % len(top)]]
                     _draw_lines(top_loop, COL_LINE_SOFT, 1.5)                       # where it ends up
+                    # Where the far edge runs backwards the walls have folded through each
+                    # other (a tight hollow, or more height than the bend allows): show it in red
+                    m = len(top)
+                    folded = []
+                    for i in range(m):
+                        e, f = ring[(i + 1) % m] - ring[i], top[(i + 1) % m] - top[i]
+                        if f.length > 1e-9 and e.length > 1e-9 and e.dot(f) <= 0:
+                            folded += [top[i], top[(i + 1) % m]]
+                    if folded:
+                        self.crossing = True
+                        _draw_lines(folded, COL_CROSS, 4.0)
                     _draw_dashed(context, [(to_w(xy), far(xy)) for xy in corner_xy], COL_LINE_SOFT, 1.5)
                 base = self.ex_base
                 _draw_dashed(context, [(base, base + self.ex_normal * h)], COL_ARROW, 2.0, 9.0, 5.0)  # the shaft
@@ -2711,10 +2857,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 _draw_lines(loop, COL_LINE, 2.5)
             else:
                 _draw_lines(open_line, COL_LINE, 2.5, 'LINE_STRIP')
-                if len(pts) >= 3:  # closing edge, faint
-                    tail = sample_outline([pts[-1], pts[0]], 16, closed=False)
-                    _draw_lines([to_w(s[0]) for s in tail] + [to_w(pts[0]["co"])],
-                                COL_LINE_SOFT, 1.5, 'LINE_STRIP')
+                if len(pts) >= 3:  # closing edge, faint (over the surface too when wrapping)
+                    tail = self._wrap_samples(sample_outline([pts[-1], pts[0]], 16, closed=False) +
+                                              [((tuple(pts[0]["co"])), True, False)], closed=False)
+                    _draw_lines([to_w(s[0]) for s in tail], COL_LINE_SOFT, 1.5, 'LINE_STRIP')
 
         axis = getattr(self, "axis", None)
         if (self.stage == 'DRAW' and axis and self.pts and self.hover is not None
@@ -2886,6 +3032,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             text = typed_label(context, self.typed) if self.typed else format_length(context, self.cur_height)
             if self.cur_symmetric:
                 text = "± " + text
+            if getattr(self, "crossing", False):
+                text += "   edges cross!"
             if abs(self.cur_taper - 1.0) > 1e-6:
                 text += f"   taper {round(self.cur_taper * 100)}%"
             font = 0
@@ -3241,7 +3389,8 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
         self.pts = [dict(q) for q in self.d["points"]]
         wrap_target = bpy.data.objects.get(self.d["wrap_target"]) if self.d["wrap_target"] else None
         self.wrapper = make_wrap(wrap_target, ignore=self.ob) if wrap_target is not None else None
-        self.smap = map_for(self.wrapper, self.ob.matrix_world, self.d["wrap_anchor"], self.d["lift"])
+        self.smap = map_for(self.wrapper, self.ob.matrix_world, self.d["wrap_anchor"], self.d["lift"],
+                            self.d["wrap_method"])
         if self.smap is None:
             self.wrapper = None
         self.original = {k: (list(v) if isinstance(v, list) else v) for k, v in self.d.items()}
@@ -3608,7 +3757,11 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         layout.prop(s, "on_surface")
         props = tool.operator_properties("view3d.shape_draw")
         layout.prop(props, "attach", text="Attach")
-        layout.prop(props, "wrap", text="", icon='MOD_SHRINKWRAP')
+        row = layout.row(align=True)
+        row.prop(props, "wrap", text="", icon='MOD_SHRINKWRAP')
+        sub = row.row(align=True)
+        sub.active = props.wrap
+        sub.prop(props, "wrap_method", text="")
         layout.prop(props, "fillet")
         layout.prop(props, "output", text="")
         layout.prop(props, "bevel")
