@@ -1210,8 +1210,15 @@ class SurfaceMap:
         g = [rel.dot(self.tu), rel.dot(self.tv)]
         if self.method == 'PROJECT':
             return g[0], g[1]
-        for _ in range(16):
-            loc, _n, fu, fv = self.walk(*g)
+        target = self._near(world)
+        tn = target[1] if target is not None else None
+        for _ in range(24):
+            loc, n_loc, fu, fv = self.walk(*g)
+            if tn is not None and n_loc.dot(tn) < 0.9999:
+                # Measure the miss on the clicked face itself: from a flat top, a click down a
+                # side is straight "down" there, which the top's own axes can't see
+                rot = n_loc.rotation_difference(tn)
+                fu, fv = rot @ fu, rot @ fv
             e = world - loc
             cu, cv = e.dot(fu), e.dot(fv)
             g[0] += cu

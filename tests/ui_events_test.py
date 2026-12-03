@@ -720,6 +720,41 @@ def wrap_far_check():
           abs(reach - math.pi / 2) < 0.02, round(reach, 4))
 
 
+CYL = Vector((-6.5, 4.5, 0.0))
+
+
+def cyl_fold():
+    """Your case: start on a cylinder's flat top and drag a rectangle down onto its side."""
+    bpy.ops.mesh.primitive_cylinder_add(radius=1.0, depth=2.0, location=CYL)
+    bpy.context.active_object.name = "Cyl"
+    bpy.context.scene.shape_draw.mode = 'RECT'
+    tool_props().fillet = 0.0
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def cyl_fold_draw():
+    a = px(CYL.x - 0.25, CYL.y + 0.25, 1.0)
+    b = px(CYL.x + 0.25, CYL.y - 1.0, 0.4)  # on the front of the round side, below the rim
+    move(a)
+    drag(a, b)
+    type_text(".1", a)
+    key('RET', a)
+
+
+def cyl_fold_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    bpy.context.view_layer.update()
+    co = [ob.matrix_world @ v.co for v in ob.data.vertices] if ob else []
+    low = min((v.z for v in co), default=9)
+    check("cylinder: from the flat top over the rim and down the side",
+          d is not None and d["wrap_target"] == "Cyl" and low < 0.6, (d and d["wrap_target"], round(low, 3)))
+    check("cylinder: hugging it all the way (nothing sticking out)",
+          bool(co) and max(math.hypot(v.x - CYL.x, v.y - CYL.y) for v in co) < 1.12,
+          co and round(max(math.hypot(v.x - CYL.x, v.y - CYL.y) for v in co), 3))
+
+
 def fillet_draw():
     """Base Fillet 0.2 on a 1 x 1 rectangle on the ground: its foot is 0.4 wider."""
     bpy.context.scene.shape_draw.mode = 'RECT'
@@ -775,7 +810,7 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check,
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
          switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
-         fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, fillet_draw,
+         fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
          fillet_check_base, preview_step,
          preview_check]
 
