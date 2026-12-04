@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+- Much faster redo panel on wrapped shapes (thanks for the report, Anton). Changing Height,
+  Taper, Bevel or any other setting after drawing on a curved object used to rebuild everything,
+  including re-reading the whole surface underneath, so the sliders lagged, more so on dense
+  meshes. The surface and the wrapped points are now kept between changes (and re-read when the
+  object changes), and the heavy maths uses numpy. A slider change on a wrapped shape takes
+  about 20 ms, down from 0.2 to 0.9 s.
+
 ## 0.3.0
 
 **Draw on curved surfaces, and over edges** (suggested in a review, thank you)

@@ -47,7 +47,7 @@ Edit Outline (E over a shape with the tool active, the tool header, or the Objec
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 3, 0),
+    "version": (0, 3, 1),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -57,6 +57,11 @@ bl_info = {
 import math
 
 import bpy
+
+try:  # ships with Blender; the pure-Python fallbacks below keep the smoke test free of it
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
                        FloatProperty, FloatVectorProperty, IntProperty,
                        PointerProperty, StringProperty)
@@ -785,10 +790,48 @@ def _dist_to_ring(p, poly):
     return best
 
 
+def points_in_poly(pts, poly):
+    """For each 2D point, is it inside the ring? (numpy: all at once)"""
+    P = np.asarray(pts, dtype=float).reshape(-1, 2)
+    R = np.asarray(poly, dtype=float)
+    x, y = P[:, 0:1], P[:, 1:2]
+    x1, y1 = R[None, :, 0], R[None, :, 1]
+    x2, y2 = np.roll(R[:, 0], -1)[None, :], np.roll(R[:, 1], -1)[None, :]
+    spans = (y1 > y) != (y2 > y)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        cross_x = (x2 - x1) * (y - y1) / (y2 - y1) + x1
+    return (np.count_nonzero(spans & (x < cross_x), axis=1) % 2) == 1
+
+
+def dists_to_ring(pts, poly):
+    """Each 2D point's distance to the ring's edges (numpy: all at once)."""
+    P = np.asarray(pts, dtype=float).reshape(-1, 2)
+    A = np.asarray(poly, dtype=float)
+    D = np.roll(A, -1, axis=0) - A
+    ln = (D * D).sum(axis=1)
+    rel = P[:, None, :] - A[None, :, :]
+    u = np.clip((rel * D[None]).sum(axis=2) / np.where(ln > 0, ln, 1.0)[None], 0.0, 1.0)
+    near = A[None] + u[..., None] * D[None]
+    return np.sqrt(((P[:, None, :] - near) ** 2).sum(axis=2)).min(axis=1)
+
+
 def fill_points(poly, spacing):
     """Grid points inside the ring, kept clear of its edge (for a cap that can bend)."""
     if spacing <= 0:
         return []
+    if np is not None:
+        R = np.asarray(poly, dtype=float)
+        i0, i1 = math.floor(R[:, 0].min() / spacing), math.ceil(R[:, 0].max() / spacing)
+        j0, j1 = math.floor(R[:, 1].min() / spacing), math.ceil(R[:, 1].max() / spacing)
+        ii, jj = np.meshgrid(np.arange(i0, i1 + 1), np.arange(j0, j1 + 1), indexing='ij')
+        P = np.stack([ii.ravel() * spacing, jj.ravel() * spacing], axis=1)
+        if not len(P):
+            return []
+        keep = points_in_poly(P, R)
+        P = P[keep]
+        if len(P):
+            P = P[dists_to_ring(P, R) > spacing * 0.45]
+        return [tuple(q) for q in P.tolist()]
     xs = [p[0] for p in poly]
     ys = [p[1] for p in poly]
     pts = []
@@ -821,12 +864,15 @@ def _cap(bm, ring, coords, z, spacing, top):
     remap = [ids[0] if ids else -1 for ids in out[3]]
     verts = list(ring) + [bm.verts.new((x, y, z)) for x, y in inner]
     faces = []
-    for tri in out[2]:
-        idx = [remap[t] for t in tri]
-        if -1 in idx:
-            continue
-        c = (sum(pts[i][0] for i in idx) / 3, sum(pts[i][1] for i in idx) / 3)
-        if not point_in_poly(c, coords):
+    tris = [[remap[t] for t in tri] for tri in out[2]]
+    tris = [idx for idx in tris if -1 not in idx]
+    centres = [(sum(pts[i][0] for i in idx) / 3, sum(pts[i][1] for i in idx) / 3) for idx in tris]
+    if np is not None and centres:
+        inside = points_in_poly(centres, coords).tolist()
+    else:
+        inside = [point_in_poly(c, coords) for c in centres]
+    for idx, ok in zip(tris, inside, strict=True):
+        if not ok:
             continue
         p0, p1, p2 = (pts[i] for i in idx)
         cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])
@@ -964,10 +1010,62 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
 SMOOTH_COS = math.cos(math.radians(30.0))
 
 
+def edge_aware_normals_np(me, nmat):
+    """edge_aware_normals, all at once with numpy: a (triangles, 3 corners, xyz) array."""
+    P, L, T = len(me.polygons), len(me.loops), len(me.loop_triangles)
+    pn = np.empty(P * 3)
+    me.polygons.foreach_get("normal", pn)
+    pn = pn.reshape(P, 3) @ np.array(nmat).T
+    pn /= np.maximum(np.linalg.norm(pn, axis=1), 1e-12)[:, None]
+    area = np.empty(P)
+    me.polygons.foreach_get("area", area)
+    area = np.maximum(area, 1e-12)
+    lv = np.empty(L, dtype=np.int64)
+    me.loops.foreach_get("vertex_index", lv)
+    lstart = np.empty(P, dtype=np.int64)
+    ltotal = np.empty(P, dtype=np.int64)
+    me.polygons.foreach_get("loop_start", lstart)
+    me.polygons.foreach_get("loop_total", ltotal)
+    lp = np.empty(L, dtype=np.int64)  # which face each loop belongs to
+    lp[np.repeat(lstart, ltotal) + _ranges(ltotal)] = np.repeat(np.arange(P), ltotal)
+    tv = np.empty(T * 3, dtype=np.int64)
+    me.loop_triangles.foreach_get("vertices", tv)
+    tp = np.empty(T, dtype=np.int64)
+    me.loop_triangles.foreach_get("polygon_index", tp)
+    # the faces round each vertex
+    order = np.argsort(lv, kind='stable')
+    lp_by_v = lp[order]
+    count = np.bincount(lv, minlength=len(me.vertices))
+    first = np.concatenate(([0], np.cumsum(count)[:-1]))
+    corner_poly = np.repeat(tp, 3)
+    deg = count[tv]
+    which = np.repeat(np.arange(T * 3), deg)
+    q = lp_by_v[np.repeat(first[tv], deg) + _ranges(deg)]
+    n0 = pn[corner_poly][which]
+    w = ((pn[q] * n0).sum(axis=1) > SMOOTH_COS) * area[q]
+    acc = np.zeros((T * 3, 3))
+    for k in range(3):
+        acc[:, k] = np.bincount(which, weights=pn[q, k] * w, minlength=T * 3)
+    ln = np.linalg.norm(acc, axis=1)
+    acc = np.where((ln > 1e-12)[:, None], acc / np.maximum(ln, 1e-12)[:, None], pn[corner_poly])
+    return acc.reshape(T, 3, 3)
+
+
+def _ranges(counts):
+    """0..n-1 for each n in counts, joined: [2, 3] -> [0, 1, 0, 1, 2]."""
+    counts = np.asarray(counts, dtype=np.int64)
+    if not len(counts):
+        return np.zeros(0, dtype=np.int64)
+    ends = np.cumsum(counts)
+    return np.arange(ends[-1]) - np.repeat(ends - counts, counts)
+
+
 def edge_aware_normals(me, nmat):
     """Per triangle corner: the normal smoothed over the faces round that corner that meet
     it at under 30 degrees (Blender's Smooth by Angle rule), whatever the shading. A ball,
     flat-shaded or not, bends smoothly; a cube's faces stay flat right up to their edges."""
+    if np is not None:
+        return [tuple(Vector(c) for c in tri) for tri in edge_aware_normals_np(me, nmat).tolist()]
     pn = [(nmat @ q.normal).normalized() for q in me.polygons]
     area = [q.area for q in me.polygons]
     around = [[] for _v in me.vertices]
@@ -1006,17 +1104,30 @@ class SurfaceWrap:
         try:
             mw = ob_eval.matrix_world.copy()
             nmat = mw.inverted_safe().transposed().to_3x3()
-            self.verts = [mw @ v.co for v in me.vertices]
             me.calc_loop_triangles()
-            self.tris = [tuple(t.vertices) for t in me.loop_triangles]
-            self.tri_normals = edge_aware_normals(me, nmat)
+            if np is not None:
+                co = np.empty(len(me.vertices) * 3)
+                me.vertices.foreach_get("co", co)
+                co = co.reshape(-1, 3) @ np.array(mw.to_3x3()).T + np.array(mw.translation)
+                tv = np.empty(len(me.loop_triangles) * 3, dtype=np.int64)
+                me.loop_triangles.foreach_get("vertices", tv)
+                self.verts = [Vector(c) for c in co.tolist()]
+                self.tris = [tuple(t) for t in tv.reshape(-1, 3).tolist()]
+                self.tri_normals = edge_aware_normals_np(me, nmat) if self.tris else None
+                if len(co):
+                    self.reach = reach or max(float(np.linalg.norm(co.max(axis=0) - co.min(axis=0))), 1e-3)
+            else:
+                self.verts = [mw @ v.co for v in me.vertices]
+                self.tris = [tuple(t.vertices) for t in me.loop_triangles]
+                self.tri_normals = edge_aware_normals(me, nmat)
+                if self.verts:
+                    lo = Vector((min(v[k] for v in self.verts) for k in range(3)))
+                    hi = Vector((max(v[k] for v in self.verts) for k in range(3)))
+                    self.reach = reach or max((hi - lo).length, 1e-3)
         finally:
             ob_eval.to_mesh_clear()
         if self.tris:
             self.tree = BVHTree.FromPolygons(self.verts, self.tris)
-            lo = Vector((min(v[k] for v in self.verts) for k in range(3)))
-            hi = Vector((max(v[k] for v in self.verts) for k in range(3)))
-            self.reach = reach or max((hi - lo).length, 1e-3)
 
     def surface(self, p, n):
         """(point, normal) where p, sent along -n or +n, first meets the surface; None if it doesn't."""
@@ -1035,7 +1146,7 @@ class SurfaceWrap:
     def normal_at(self, loc, nor, idx, ref=None):
         """The surface's smooth (interpolated) normal at loc on triangle idx (on ref's side, if given)."""
         a, b, c = (self.verts[i] for i in self.tris[idx])
-        na, nb, nc = self.tri_normals[idx]
+        na, nb, nc = (Vector(n) for n in self.tri_normals[idx])
         w = geometry.barycentric_transform(loc, a, b, c, Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
         normal = na * w.x + nb * w.y + nc * w.z
         if normal.length < 1e-9:
@@ -1235,9 +1346,27 @@ def map_for(wrap, matrix, anchor, lift=0.0, method='WALK'):
         return None
     m3 = matrix.to_3x3()
     n = (m3 @ Vector((0, 0, 1))).normalized()
-    smap = SurfaceMap(wrap, matrix @ Vector((anchor[0], anchor[1], 0.0)) - n * lift, n,
-                      m3 @ Vector((1, 0, 0)), method)
+    smap = surface_map(wrap, matrix @ Vector((anchor[0], anchor[1], 0.0)) - n * lift, n,
+                       m3 @ Vector((1, 0, 0)), method)
     return smap if smap.ok else None
+
+
+_MAPS = {}  # (surface, anchor, axes, method) -> SurfaceMap, so its walked points are kept
+
+
+def surface_map(wrap, anchor, n, xaxis, method='WALK'):
+    """The SurfaceMap for these, reused while they stay the same (a slider changing the
+    height or taper doesn't move anything over the surface, so nothing is walked again)."""
+    r = lambda v: tuple(round(c, 6) for c in v)  # noqa: E731
+    key = (id(wrap), r(anchor), r(n), r(xaxis), method)
+    got = _MAPS.get(key)
+    if got is not None and got.wrap is wrap:
+        return got
+    smap = SurfaceMap(wrap, anchor, n, xaxis, method)
+    if len(_MAPS) > 8:
+        _MAPS.clear()
+    _MAPS[key] = smap
+    return smap
 
 
 def segments_cross(a, b, c, d):
@@ -1435,8 +1564,25 @@ def load_outline(ob):
     return d
 
 
+_WRAPS = {}  # (object, cut ignored) -> (fingerprint, SurfaceWrap): re-read only when it changes
+
+
+def _fingerprint(ob_eval):
+    """Cheap test for "same surface as last time": vertex count, placement and positions."""
+    me = ob_eval.data if ob_eval.type == 'MESH' else None
+    if me is None or np is None:
+        return None
+    co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    return (len(me.vertices), len(me.polygons), tuple(round(v, 6) for row in ob_eval.matrix_world for v in row),
+            hash(co.tobytes()))
+
+
 def make_wrap(target, ignore=None):
-    """A SurfaceWrap for `target`, looking past the cut `ignore` makes in it (its own hole)."""
+    """A SurfaceWrap for `target`, looking past the cut `ignore` makes in it (its own hole).
+
+    The redo panel rebuilds the shape on every slider change: the surface underneath
+    hasn't changed, so it's kept and only read again when the object does change."""
     if target is None:
         return None
     mods = [m for m in target.modifiers if m.type == 'BOOLEAN' and ignore is not None
@@ -1446,7 +1592,21 @@ def make_wrap(target, ignore=None):
     try:
         if mods:
             bpy.context.view_layer.update()
-        return SurfaceWrap(target, bpy.context.evaluated_depsgraph_get())
+        dg = bpy.context.evaluated_depsgraph_get()
+        key = (target.name, ignore.name if ignore is not None else "")
+        try:
+            fp = _fingerprint(target.evaluated_get(dg))
+        except (ReferenceError, RuntimeError):
+            fp = None
+        got = _WRAPS.get(key)
+        if fp is not None and got is not None and got[0] == fp:
+            return got[1]
+        wrap = SurfaceWrap(target, dg)
+        if fp is not None:
+            if len(_WRAPS) > 8:
+                _WRAPS.clear()
+            _WRAPS[key] = (fp, wrap)
+        return wrap
     finally:
         for m in mods:
             m.show_viewport = True

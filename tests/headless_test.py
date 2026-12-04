@@ -484,4 +484,20 @@ dp = sd.load_outline(ob)
 r = radii(ob)
 assert dp["wrap_method"] == 'PROJECT' and abs(min(r) - 2.0) < 0.02 and abs(max(r) - 2.2) < 0.02
 
+# 0.3.1: the surface is remembered between redo-panel rebuilds, and re-read when it changes
+bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, location=(40, 0, 0))
+orb = bpy.context.active_object
+w1 = sd.make_wrap(orb)
+assert sd.make_wrap(orb) is w1                      # same surface: kept
+orb.location.x += 1.0
+bpy.context.view_layer.update()
+w2 = sd.make_wrap(orb)
+assert w2 is not w1                                 # moved: read again
+orb.data.vertices[0].co.z += 0.1
+orb.data.update()
+bpy.context.view_layer.update()
+assert sd.make_wrap(orb) is not w2                  # edited: read again
+m1 = sd.surface_map(w2, Vector((41, 0, 1)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+assert sd.surface_map(w2, Vector((41, 0, 1)), Vector((0, 0, 1)), Vector((1, 0, 0))) is m1
+
 print("ALL_OK")
