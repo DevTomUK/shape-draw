@@ -790,58 +790,52 @@ def _dist_to_ring(p, poly):
     return best
 
 
-def points_in_poly(pts, poly):
-    """For each 2D point, is it inside the ring? (numpy: all at once)"""
-    P = np.asarray(pts, dtype=float).reshape(-1, 2)
-    R = np.asarray(poly, dtype=float)
-    x, y = P[:, 0:1], P[:, 1:2]
-    x1, y1 = R[None, :, 0], R[None, :, 1]
-    x2, y2 = np.roll(R[:, 0], -1)[None, :], np.roll(R[:, 1], -1)[None, :]
-    spans = (y1 > y) != (y2 > y)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        cross_x = (x2 - x1) * (y - y1) / (y2 - y1) + x1
-    return (np.count_nonzero(spans & (x < cross_x), axis=1) % 2) == 1
-
-
-def dists_to_ring(pts, poly):
-    """Each 2D point's distance to the ring's edges (numpy: all at once)."""
-    P = np.asarray(pts, dtype=float).reshape(-1, 2)
-    A = np.asarray(poly, dtype=float)
-    D = np.roll(A, -1, axis=0) - A
-    ln = (D * D).sum(axis=1)
-    rel = P[:, None, :] - A[None, :, :]
-    u = np.clip((rel * D[None]).sum(axis=2) / np.where(ln > 0, ln, 1.0)[None], 0.0, 1.0)
-    near = A[None] + u[..., None] * D[None]
-    return np.sqrt(((P[:, None, :] - near) ** 2).sum(axis=2)).min(axis=1)
-
-
 def fill_points(poly, spacing):
-    """Grid points inside the ring, kept clear of its edge (for a cap that can bend)."""
-    if spacing <= 0:
+    """Grid points inside the ring, kept clear of its edge (for a cap that can bend).
+
+    Row by row: where each grid row crosses the ring gives the inside stretches, and only
+    points next to an edge (found through a bucket grid of the edges) are measured against
+    it. So it stays quick and small however fine the spacing."""
+    if spacing <= 0 or len(poly) < 3:
         return []
-    if np is not None:
-        R = np.asarray(poly, dtype=float)
-        i0, i1 = math.floor(R[:, 0].min() / spacing), math.ceil(R[:, 0].max() / spacing)
-        j0, j1 = math.floor(R[:, 1].min() / spacing), math.ceil(R[:, 1].max() / spacing)
-        ii, jj = np.meshgrid(np.arange(i0, i1 + 1), np.arange(j0, j1 + 1), indexing='ij')
-        P = np.stack([ii.ravel() * spacing, jj.ravel() * spacing], axis=1)
-        if not len(P):
-            return []
-        keep = points_in_poly(P, R)
-        P = P[keep]
-        if len(P):
-            P = P[dists_to_ring(P, R) > spacing * 0.45]
-        return [tuple(q) for q in P.tolist()]
-    xs = [p[0] for p in poly]
-    ys = [p[1] for p in poly]
+    n = len(poly)
+    clear = spacing * 0.45
+    cell = spacing
+    buckets = {}
+    for k in range(n):
+        (x1, y1), (x2, y2) = poly[k], poly[(k + 1) % n]
+        for ci in range(math.floor((min(x1, x2) - clear) / cell), math.floor((max(x1, x2) + clear) / cell) + 1):
+            for cj in range(math.floor((min(y1, y2) - clear) / cell), math.floor((max(y1, y2) + clear) / cell) + 1):
+                buckets.setdefault((ci, cj), []).append(k)
+
+    def near_edge(x, y):
+        hits = buckets.get((math.floor(x / cell), math.floor(y / cell)))
+        if not hits:
+            return False
+        for k in hits:
+            (ax, ay), (bx, by) = poly[k], poly[(k + 1) % n]
+            dx, dy = bx - ax, by - ay
+            ln = dx * dx + dy * dy
+            u = 0.0 if ln < 1e-18 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / ln))
+            if math.hypot(ax + dx * u - x, ay + dy * u - y) <= clear:
+                return True
+        return False
+
+    ys = [q[1] for q in poly]
     pts = []
-    i0, i1 = math.floor(min(xs) / spacing), math.ceil(max(xs) / spacing)
-    j0, j1 = math.floor(min(ys) / spacing), math.ceil(max(ys) / spacing)
-    for i in range(i0, i1 + 1):
-        for j in range(j0, j1 + 1):
-            p = (i * spacing, j * spacing)
-            if point_in_poly(p, poly) and _dist_to_ring(p, poly) > spacing * 0.45:
-                pts.append(p)
+    for j in range(math.floor(min(ys) / spacing), math.ceil(max(ys) / spacing) + 1):
+        y = j * spacing
+        xs = []
+        for k in range(n):
+            (x1, y1), (x2, y2) = poly[k], poly[(k + 1) % n]
+            if (y1 > y) != (y2 > y):
+                xs.append((x2 - x1) * (y - y1) / (y2 - y1) + x1)
+        xs.sort()
+        for a, b in zip(xs[0::2], xs[1::2], strict=False):  # inside between each pair of crossings
+            for i in range(math.ceil(a / spacing), math.floor(b / spacing) + 1):
+                x = i * spacing
+                if a < x < b and not near_edge(x, y):
+                    pts.append((x, y))
     return pts
 
 
@@ -854,9 +848,8 @@ def _cap(bm, ring, coords, z, spacing, top):
         return [bm.faces.new(face_order)]
     pts = list(coords) + inner
     n = len(coords)
-    try:
-        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], [(i, (i + 1) % n) for i in range(n)],
-                                       [], 0, 1e-9)
+    try:  # type 1: only the triangles inside the outline come back
+        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], [], [list(range(n))], 1, 1e-9)
     except Exception:
         out = None
     if out is None or len(out[0]) != len(pts):  # it had to add points: keep it simple
@@ -864,15 +857,9 @@ def _cap(bm, ring, coords, z, spacing, top):
     remap = [ids[0] if ids else -1 for ids in out[3]]
     verts = list(ring) + [bm.verts.new((x, y, z)) for x, y in inner]
     faces = []
-    tris = [[remap[t] for t in tri] for tri in out[2]]
-    tris = [idx for idx in tris if -1 not in idx]
-    centres = [(sum(pts[i][0] for i in idx) / 3, sum(pts[i][1] for i in idx) / 3) for idx in tris]
-    if np is not None and centres:
-        inside = points_in_poly(centres, coords).tolist()
-    else:
-        inside = [point_in_poly(c, coords) for c in centres]
-    for idx, ok in zip(tris, inside, strict=True):
-        if not ok:
+    for tri in out[2]:
+        idx = [remap[t] for t in tri]
+        if -1 in idx or len(idx) != 3:
             continue
         p0, p1, p2 = (pts[i] for i in idx)
         cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])
@@ -1008,18 +995,31 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
 
 
 SMOOTH_COS = math.cos(math.radians(30.0))
+CREASE_COS = math.cos(math.radians(14.9))  # a face this far off its vertex's average: a crease
 
 
 def edge_aware_normals_np(me, nmat):
-    """edge_aware_normals, all at once with numpy: a (triangles, 3 corners, xyz) array."""
-    P, L, T = len(me.polygons), len(me.loops), len(me.loop_triangles)
+    """edge_aware_normals, all at once with numpy: a (triangles, 3 corners, xyz) array.
+
+    Where every face round a vertex is within 15 degrees of their average (all of a smooth
+    surface) the 30 degree rule takes them all, which is just the vertex's smooth normal;
+    only corners at a real crease are worked out face by face."""
+    P, L, T, V = len(me.polygons), len(me.loops), len(me.loop_triangles), len(me.vertices)
+    tv = np.empty(T * 3, dtype=np.int64)
+    me.loop_triangles.foreach_get("vertices", tv)
+    tv = tv.reshape(T, 3)
+    tp = np.empty(T, dtype=np.int64)
+    me.loop_triangles.foreach_get("polygon_index", tp)
+    area = np.empty(P)
+    me.polygons.foreach_get("area", area)  # Blender's own (bent quads differ from their triangles)
+    area = np.maximum(area, 1e-12)
     pn = np.empty(P * 3)
-    me.polygons.foreach_get("normal", pn)
+    try:
+        me.polygon_normals.foreach_get("vector", pn)
+    except AttributeError:  # Blender before 4.1
+        me.polygons.foreach_get("normal", pn)
     pn = pn.reshape(P, 3) @ np.array(nmat).T
     pn /= np.maximum(np.linalg.norm(pn, axis=1), 1e-12)[:, None]
-    area = np.empty(P)
-    me.polygons.foreach_get("area", area)
-    area = np.maximum(area, 1e-12)
     lv = np.empty(L, dtype=np.int64)
     me.loops.foreach_get("vertex_index", lv)
     lstart = np.empty(P, dtype=np.int64)
@@ -1028,27 +1028,33 @@ def edge_aware_normals_np(me, nmat):
     me.polygons.foreach_get("loop_total", ltotal)
     lp = np.empty(L, dtype=np.int64)  # which face each loop belongs to
     lp[np.repeat(lstart, ltotal) + _ranges(ltotal)] = np.repeat(np.arange(P), ltotal)
-    tv = np.empty(T * 3, dtype=np.int64)
-    me.loop_triangles.foreach_get("vertices", tv)
-    tp = np.empty(T, dtype=np.int64)
-    me.loop_triangles.foreach_get("polygon_index", tp)
-    # the faces round each vertex
-    order = np.argsort(lv, kind='stable')
-    lp_by_v = lp[order]
-    count = np.bincount(lv, minlength=len(me.vertices))
-    first = np.concatenate(([0], np.cumsum(count)[:-1]))
-    corner_poly = np.repeat(tp, 3)
-    deg = count[tv]
-    which = np.repeat(np.arange(T * 3), deg)
-    q = lp_by_v[np.repeat(first[tv], deg) + _ranges(deg)]
-    n0 = pn[corner_poly][which]
-    w = ((pn[q] * n0).sum(axis=1) > SMOOTH_COS) * area[q]
-    acc = np.zeros((T * 3, 3))
+    vsum = np.zeros((V, 3))
+    w = area[lp]
     for k in range(3):
-        acc[:, k] = np.bincount(which, weights=pn[q, k] * w, minlength=T * 3)
-    ln = np.linalg.norm(acc, axis=1)
-    acc = np.where((ln > 1e-12)[:, None], acc / np.maximum(ln, 1e-12)[:, None], pn[corner_poly])
-    return acc.reshape(T, 3, 3)
+        vsum[:, k] = np.bincount(lv, weights=pn[lp, k] * w, minlength=V)
+    vn = vsum / np.maximum(np.linalg.norm(vsum, axis=1), 1e-12)[:, None]
+    out = vn[tv].copy()  # (T, 3, 3): smooth everywhere to start with
+    crease = np.zeros(V, dtype=bool)
+    crease[lv[(pn[lp] * vn[lv]).sum(axis=1) < CREASE_COS]] = True
+    corners = np.flatnonzero(crease[tv].ravel())
+    if len(corners):
+        order = np.argsort(lv, kind='stable')
+        lp_by_v = lp[order]
+        count = np.bincount(lv, minlength=V)
+        first = np.concatenate(([0], np.cumsum(count)[:-1]))
+        cv = tv.ravel()[corners]
+        cp = np.repeat(tp, 3)[corners]
+        deg = count[cv]
+        which = np.repeat(np.arange(len(corners)), deg)
+        q = lp_by_v[np.repeat(first[cv], deg) + _ranges(deg)]
+        keep = ((pn[q] * pn[cp][which]).sum(axis=1) > SMOOTH_COS) * area[q]
+        acc = np.zeros((len(corners), 3))
+        for k in range(3):
+            acc[:, k] = np.bincount(which, weights=pn[q, k] * keep, minlength=len(corners))
+        ln = np.linalg.norm(acc, axis=1)
+        acc = np.where((ln > 1e-12)[:, None], acc / np.maximum(ln, 1e-12)[:, None], pn[cp])
+        out.reshape(T * 3, 3)[corners] = acc
+    return out
 
 
 def _ranges(counts):
@@ -1096,6 +1102,7 @@ class SurfaceWrap:
     def __init__(self, target, depsgraph, reach=None):
         self.tree = None
         self.reach = reach or 1.0
+        self.verts, self.tris = [], []
         ob_eval = target.evaluated_get(depsgraph)
         try:
             me = ob_eval.to_mesh()
@@ -1106,14 +1113,16 @@ class SurfaceWrap:
             nmat = mw.inverted_safe().transposed().to_3x3()
             me.calc_loop_triangles()
             if np is not None:
-                co = np.empty(len(me.vertices) * 3)
-                me.vertices.foreach_get("co", co)
-                co = co.reshape(-1, 3) @ np.array(mw.to_3x3()).T + np.array(mw.translation)
+                local = np.empty(len(me.vertices) * 3)
+                me.vertices.foreach_get("co", local)
+                local = local.reshape(-1, 3)
+                co = local @ np.array(mw.to_3x3()).T + np.array(mw.translation)
                 tv = np.empty(len(me.loop_triangles) * 3, dtype=np.int64)
                 me.loop_triangles.foreach_get("vertices", tv)
-                self.verts = [Vector(c) for c in co.tolist()]
-                self.tris = [tuple(t) for t in tv.reshape(-1, 3).tolist()]
-                self.tri_normals = edge_aware_normals_np(me, nmat) if self.tris else None
+                self.verts = co                      # rows read as Vectors where needed
+                self.tris = tv.reshape(-1, 3)
+                # single precision: plenty for a direction, half the memory on a dense sculpt
+                self.tri_normals = edge_aware_normals_np(me, nmat).astype(np.float32) if len(self.tris) else None
                 if len(co):
                     self.reach = reach or max(float(np.linalg.norm(co.max(axis=0) - co.min(axis=0))), 1e-3)
             else:
@@ -1126,8 +1135,11 @@ class SurfaceWrap:
                     self.reach = reach or max((hi - lo).length, 1e-3)
         finally:
             ob_eval.to_mesh_clear()
-        if self.tris:
-            self.tree = BVHTree.FromPolygons(self.verts, self.tris)
+        if len(self.tris):
+            if np is not None:
+                self.tree = BVHTree.FromPolygons(self.verts.tolist(), self.tris.tolist())
+            else:
+                self.tree = BVHTree.FromPolygons(self.verts, self.tris)
 
     def surface(self, p, n):
         """(point, normal) where p, sent along -n or +n, first meets the surface; None if it doesn't."""
@@ -1145,7 +1157,7 @@ class SurfaceWrap:
 
     def normal_at(self, loc, nor, idx, ref=None):
         """The surface's smooth (interpolated) normal at loc on triangle idx (on ref's side, if given)."""
-        a, b, c = (self.verts[i] for i in self.tris[idx])
+        a, b, c = (Vector(self.verts[i]) for i in self.tris[idx])
         na, nb, nc = (Vector(n) for n in self.tri_normals[idx])
         w = geometry.barycentric_transform(loc, a, b, c, Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
         normal = na * w.x + nb * w.y + nc * w.z
@@ -1171,8 +1183,9 @@ class SurfaceWrap:
             return []
         out = set()
         for _loc, _nor, idx, _dist in self.tree.find_nearest_range(p, radius):
-            out.update(self.tris[idx])
-        return [self.verts[i] for i in out if (self.verts[i] - p).length <= radius]
+            out.update(int(i) for i in self.tris[idx])
+        near = (Vector(self.verts[i]) for i in out)
+        return [v for v in near if (v - p).length <= radius]
 
     def ray(self, origin, direction):
         """Where a view ray meets the surface (None if it misses)."""
@@ -1292,7 +1305,7 @@ class SurfaceMap:
         key = (round(du, 7), round(dv, 7))
         got = self.cache.get(key)
         if got is None:
-            if len(self.cache) > 50000:
+            if len(self.cache) > 20000:
                 self.cache.clear()
             if self.method == 'PROJECT':
                 p = self.origin + self.tu * du + self.tv * dv
@@ -1354,6 +1367,11 @@ def map_for(wrap, matrix, anchor, lift=0.0, method='WALK'):
 _MAPS = {}  # (surface, anchor, axes, method) -> SurfaceMap, so its walked points are kept
 
 
+def clear_caches(*_args):
+    _WRAPS.clear()
+    _MAPS.clear()
+
+
 def surface_map(wrap, anchor, n, xaxis, method='WALK'):
     """The SurfaceMap for these, reused while they stay the same (a slider changing the
     height or taper doesn't move anything over the surface, so nothing is walked again)."""
@@ -1363,8 +1381,8 @@ def surface_map(wrap, anchor, n, xaxis, method='WALK'):
     if got is not None and got.wrap is wrap:
         return got
     smap = SurfaceMap(wrap, anchor, n, xaxis, method)
-    if len(_MAPS) > 8:
-        _MAPS.clear()
+    if len(_MAPS) >= 8:
+        _MAPS.pop(next(iter(_MAPS)))
     _MAPS[key] = smap
     return smap
 
@@ -1603,8 +1621,8 @@ def make_wrap(target, ignore=None):
             return got[1]
         wrap = SurfaceWrap(target, dg)
         if fp is not None:
-            if len(_WRAPS) > 8:
-                _WRAPS.clear()
+            if len(_WRAPS) >= 3:  # a dense sculpt's surface can be big: keep only a few
+                _WRAPS.pop(next(iter(_WRAPS)))
             _WRAPS[key] = (fp, wrap)
         return wrap
     finally:
@@ -2296,6 +2314,15 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return self._to_local(sw)
         return xy
 
+    def _crossings(self, ring):
+        """ring_crossings, worked out again only when the outline has changed."""
+        key = tuple(ring)
+        got = getattr(self, "_cross_cache", None)
+        if got is None or got[0] != key:
+            got = (key, ring_crossings(ring) if len(ring) <= 1500 else set())
+            self._cross_cache = got
+        return got[1]
+
     def _wrap_samples(self, samples, closed=True):
         """Extra points on long edges, so a wrapped preview follows the surface."""
         if getattr(self, "smap", None) is None or len(samples) < 2:
@@ -2910,25 +2937,29 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         ys = [p[1] for p in pts2d]
         x0, x1 = min(xs) - pad, max(xs) + pad
         y0, y1 = min(ys) - pad, max(ys) + pad
-        mult = max(1, math.ceil(max(x1 - x0, y1 - y0) / step / 40))  # at most ~40 lines a side
+        mult = max(1, math.ceil(max(x1 - x0, y1 - y0) / step / 24))  # at most ~24 lines a side
         g = step * mult
         i0, i1 = math.floor(x0 / g), math.ceil(x1 / g)
         j0, j1 = math.floor(y0 / g), math.ceil(y1 / g)
-        seg = max(i1 - i0, j1 - j0) * g / 40  # each line bends in ~40 pieces
+        # Bend points sit at fixed spots on the grid (not spread along each line), so as the
+        # mouse moves and the grid grows, the next frame reuses nearly all of them
+        sub = max(1, math.ceil(g / (self.smap.wrap.reach / 30)))
+        seg = g / sub
         minor, major = [], []
 
-        def line(a, b, out):
-            k = max(1, math.ceil(math.dist(a, b) / seg))
-            prev = self._pos(a, off)
-            for t in range(1, k + 1):
-                cur = self._pos(_lerp(a, b, t / k), off)
-                out += [prev, cur]
+        def line(fixed, lo, hi, along_x, out):
+            prev = None
+            for t in range(lo * sub, hi * sub + 1):
+                xy = (t * seg, fixed) if along_x else (fixed, t * seg)
+                cur = self._pos(xy, off)
+                if prev is not None:
+                    out += [prev, cur]
                 prev = cur
 
         for i in range(i0, i1 + 1):
-            line((i * g, j0 * g), (i * g, j1 * g), major if i % 4 == 0 else minor)
+            line(i * g, j0, j1, False, major if i % 4 == 0 else minor)
         for j in range(j0, j1 + 1):
-            line((i0 * g, j * g), (i1 * g, j * g), major if j % 4 == 0 else minor)
+            line(j * g, i0, i1, True, major if j % 4 == 0 else minor)
         gpu.state.depth_test_set('LESS_EQUAL')  # only the side of the object you can see
         try:
             _draw_lines(minor, (1.0, 1.0, 1.0, 0.14), 1.0)
@@ -2978,7 +3009,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 # so the shape stays readable instead of stacking up into a solid block.
                 _draw_tris(ring, list(tris), COL_FILL)
                 # edges that cross each other: the mesh would overlap itself
-                bad = ring_crossings([q[0] for q in samples]) if len(samples) <= 600 else set()
+                bad = self._crossings([q[0] for q in samples])
                 if bad:
                     self.crossing = True
                     n = len(ring)
@@ -3556,6 +3587,9 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
             context.view_layer.objects.active = self.ob
         self.pts = [dict(q) for q in self.d["points"]]
         wrap_target = bpy.data.objects.get(self.d["wrap_target"]) if self.d["wrap_target"] else None
+        if self.d["wrap_target"] and wrap_target is None:
+            self.report({'WARNING'}, f"\"{self.d['wrap_target']}\", which this shape was wrapped onto, isn't "
+                                     "here any more (renamed or deleted), so an edit will lay it flat")
         self.wrapper = make_wrap(wrap_target, ignore=self.ob) if wrap_target is not None else None
         self.smap = map_for(self.wrapper, self.ob.matrix_world, self.d["wrap_anchor"], self.d["lift"],
                             self.d["wrap_method"])
@@ -3961,9 +3995,21 @@ def register():
     bpy.types.VIEW3D_MT_object_context_menu.append(menu_edit)
     bpy.utils.register_tool(ShapeDrawTool, after={"builtin.measure"}, separator=True)
     _IDLE_HANDLE[0] = bpy.types.SpaceView3D.draw_handler_add(_draw_idle, (), 'WINDOW', 'POST_VIEW')
+    if _on_load not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load)
+
+
+def _on_load(*_args):
+    clear_caches()
+
+
+_on_load._bpy_persistent = True  # what bpy.app.handlers.persistent does: survive loading files
 
 
 def unregister():
+    if _on_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load)
+    clear_caches()
     if _IDLE_HANDLE[0] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_IDLE_HANDLE[0], 'WINDOW')
         _IDLE_HANDLE[0] = None

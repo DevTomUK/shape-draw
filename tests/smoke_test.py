@@ -152,4 +152,19 @@ assert sd.ring_crossings([(0, 0), (1, 0), (1, 1), (0, 1)]) == set()
 assert sd.ring_crossings([(0, 0), (1, 1), (1, 0), (0, 1)]) == {0, 2}  # a bow tie
 assert sd.ring_crossings([(0, 0), (2, 0), (1, 1), (1, -1)], closed=False) == {0, 2}
 assert len(sd.resample_ring([((0, 0), True, False), ((4, 0), True, False)], 1.0, closed=False)) == 5
+# cap filling (row by row) matches the brute-force inside + distance test exactly
+def brute_fill(poly, sp):
+    xs = [q[0] for q in poly]; ys = [q[1] for q in poly]; out = []
+    for i in range(math.floor(min(xs) / sp), math.ceil(max(xs) / sp) + 1):
+        for j in range(math.floor(min(ys) / sp), math.ceil(max(ys) / sp) + 1):
+            q = (i * sp, j * sp)
+            if sd.point_in_poly(q, poly) and sd._dist_to_ring(q, poly) > sp * 0.45:
+                out.append(q)
+    return sorted(out)
+for pts in (sd.star_points((0.13, 0.07), 1, 1.3, 5, 0.4), sd.gear_points((0, 0), 1, 0.2, 15, 0.25),
+            sd.box_shape('CHANNEL', (0, 0), (2, 1.5), opts), sd.flower_points((0, 0), 1, 0, 6, 0.4)):
+    ring = [q[0] for q in sd.dedupe_ring(sd.sample_outline(pts, 12))]
+    sp = sd.wrap_spacing_xy(ring, 24)
+    ring = [q[0] for q in sd.resample_ring([(q, True, False) for q in ring], sp)]
+    assert sorted(sd.fill_points(ring, sp)) == brute_fill(ring, sp)
 print("SMOKE_OK")
