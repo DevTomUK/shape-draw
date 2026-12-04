@@ -2,15 +2,22 @@
 
 ## 0.3.0
 
-**Draw on curved surfaces** (suggested in a review, thank you)
-- Click a sphere, a cylinder or any curved surface and the shape wraps onto it like a sticker,
-  right round the curve: distances are measured along the surface, so a long strip curls round
-  a ball instead of sliding off its edge. Its top follows the surface too. Works for every
-  shape, for Join and Cut, and with Edit Outline.
-- Every click stays exactly where you click on the surface, and points snap to the object's
-  vertices.
-- On by default (Wrap to Surface in the tool header and redo panel, with a Wrap Detail setting).
-  Flat faces are left exactly as before.
+**Draw on curved surfaces, and over edges** (suggested in a review, thank you)
+- Click a sphere, a cylinder or any other object and the shape wraps onto it like a sticker:
+  round curves and over edges, from a cylinder's flat top down its side or over the edge of a
+  box. Distances are measured along the surface, so a long strip curls round a ball instead of
+  sliding off it.
+- The height goes out from each face the shape sits on: up on a box's top, sideways on its
+  sides. Works for every shape, for Join and Cut, and with Edit Outline.
+- Every click stays exactly where you click on the surface, points snap to the object's
+  vertices, and the snap grid bends over the surface with the shape.
+- Wrap (like a sticker) or Project (straight down, like a projector, often better on lumpy
+  organic surfaces), in the tool header and redo panel, or switch wrapping off. A shape on a
+  single flat face is the same light mesh as before.
+
+**Crossing warning**
+- Where an outline crosses itself, or an extrusion would fold through itself (cutting deeper
+  than a curve, or going tall inside a hollow), the edges turn red before you commit.
 
 **Base Fillet**
 - A rounded foot where the shape meets the surface it was drawn on (tool header and redo panel).

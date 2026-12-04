@@ -269,6 +269,59 @@ def capture():
             ms.view((0.0, -0.2, 1.45), 4.6 - 0.3 * t, (0.78 + 0.1 * t, 0, 0.35 + 0.9 * t))
         add(fr, 16 if f == 20 else 0)
 
+    # Phase 6: from a cylinder's flat top, a slot dragged over the rim folds down its side.
+    CYL_TOP = (Vector((0, 0, 2.0)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+    cyl = {}
+    S_A, S_B = (-0.35, 0.6), (0.35, -1.7)
+
+    def start_phase6():
+        ms.OVERLAY.hide()
+        cursor["xy"] = None
+        ms.clear_scene()
+        bpy.ops.mesh.primitive_cylinder_add(radius=1.0, depth=2.0, vertices=48, location=(0, 0, 1))
+        c = bpy.context.active_object
+        c.active_material = ms.material("Ball", (0.32, 0.42, 0.55))
+        c.select_set(False)
+        cyl["ob"] = c
+        settings.mode = 'SLOT'
+        ms.OVERLAY.show(plane=CYL_TOP, mode='SLOT', locked_target=c.name, **ms.wrapped_on(c, CYL_TOP))
+        ms.view((0.0, -0.4, 1.4), 6.2, (1.0, 0, 0.45))
+    add(start_phase6, 4)
+    for f in range(1, 6):
+        def fr(t=ease(f / 5)):
+            cursor.update(xy=lerp((-1.4, 1.4), S_A, t), plane=CYL_TOP, down=False)
+            state(hover=cursor["xy"], q_anchor=None, pts=[])
+        add(fr)
+    for f in range(1, 15):  # drag from the top, over the rim and down the side
+        def fr(t=ease(f / 14)):
+            end = lerp(S_A, S_B, t)
+            cursor.update(xy=end, plane=CYL_TOP, down=True)
+            state(hover=None, q_anchor=S_A, q_end=end, q_square=False,
+                  pts=sd.box_shape('SLOT', S_A, end, settings))
+        add(fr, 6 if f == 14 else 0)
+    slot = sd.box_shape('SLOT', S_A, S_B, settings)
+    for f in range(1, 11):
+        def fr(t=ease(f / 10)):
+            cursor.update(xy=(1.4, -0.6), plane=CYL_TOP, down=False)
+            state(stage='EXTRUDE', pts=[dict(q) for q in slot], anchor_xy=sd.bounds_center([q["co"] for q in slot]),
+                  cur_height=round(0.2 * t / 0.05) * 0.05, q_anchor=None)
+            ms.OVERLAY.place_arrow()
+        add(fr, 6 if f == 10 else 0)
+
+    def make_slot():
+        ms.OVERLAY.hide()
+        cursor["xy"] = None
+        ob = ms.build(slot, 0.2, origin=(0, 0, 2.0), target=cyl["ob"].name, attach="PARENT",
+                      bevel=0.025, free_only=True)
+        ms.paint(ob, (0.35, 0.75, 0.55))
+        for o in bpy.context.view_layer.objects:
+            o.select_set(False)
+    add(make_slot, 8)
+    for f in range(1, 17):
+        def fr(t=ease(f / 16)):
+            ms.view((0.0, -0.4, 1.4), 6.2 - 0.4 * t, (1.0 + 0.1 * t, 0, 0.45 - 0.8 * t))
+        add(fr, 16 if f == 16 else 0)
+
     # -- capture loop ----------------------------------------------------------
     if os.path.isdir(FRAMES):
         shutil.rmtree(FRAMES)

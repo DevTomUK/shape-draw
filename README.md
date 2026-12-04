@@ -68,9 +68,13 @@ The object is rebuilt in place and keeps its position, parent, modifiers and mat
 
 ### Curved surfaces
 
-Click a sphere, a cylinder or any curved surface and the shape wraps onto it like a sticker, right round the curve, with its top following the surface. Every click stays where you click on the surface, and points snap to the object's vertices. **Wrap to Surface** (on by default, in the tool header and redo panel) turns it off; flat faces are left as they always were. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut).
+Click a sphere, a cylinder or any other object and the shape wraps onto it like a sticker: round curves and over edges, from a cylinder's flat top down its side or over the edge of a box. The height goes out from each face it sits on. Every click stays where you click on the surface, points snap to the object's vertices, and the snap grid bends over the surface with the shape.
+
+In the tool header (and redo panel), **Wrap to Surface** switches this on or off, with a choice of **Wrap** (like a sticker) or **Project** (straight down, like a projector, often better on lumpy organic surfaces). A shape on a single flat face stays a light, flat mesh. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut). Edges that cross, or an extrusion that would fold through itself, show in red before you commit.
 
 ![A star being pulled up on a ball, with a wrapped cog, a strip and a rounded hole](listing/previews_16x9/03-wrap-on-a-sphere.png)
+
+![Shapes folded over a cylinder's rim and a box's edge, each standing out from its own face](listing/previews_16x9/04-over-edges.png)
 
 Click a face of another object to start the shape on that face. Then use **Attach** in the redo panel to parent the shape to that object, join it in, or cut it in with a live boolean.
 

@@ -18,7 +18,8 @@ Drawing:
   Q                  every shape: polygons, stars, cogs, slots, brackets, arrows...
   Esc / RMB          cancel
   Near a corner, edge middle or edge of the face you're drawing on, points snap onto it.
-  On a curved surface the shape wraps onto it (Wrap to Surface); Base Fillet rounds its foot.
+  On another object the shape wraps onto it, round curves and over edges (Wrap to Surface:
+  Wrap or Project); Base Fillet rounds its foot. Red edges cross: the mesh would overlap itself.
 Box shapes (rectangle, rounded rectangle, slot, ellipse, triangles, brackets, heart...):
   click or drag      corner to corner (Shift: square)
 Round shapes (circle, polygon, star, cog, flower, semicircle) and the arrow:

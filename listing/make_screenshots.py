@@ -318,6 +318,29 @@ def shot_wrap():
     view((0.4, -0.3, 0.6), 7.2, (1.05, 0, 0.62))
 
 
+def shot_edges():
+    """Shapes folded over a cylinder's rim and a box's edges, each part standing out from its face."""
+    OVERLAY.hide()
+    clear_scene()
+    bpy.ops.mesh.primitive_cylinder_add(radius=1.0, depth=2.0, vertices=48, location=(-1.6, 0, 1))
+    cyl = bpy.context.active_object
+    cyl.name = "Cylinder"
+    cyl.active_material = material("Ball", (0.32, 0.42, 0.55))
+    paint(build(sd.box_shape('SLOT', (-1.95, -1.7), (-1.25, 0.6), bpy.context.scene.shape_draw), 0.15,
+                origin=(0, 0, 2.0), target=cyl.name, attach='PARENT', bevel=0.02, free_only=True))
+    bpy.ops.mesh.primitive_cube_add(size=1.6, location=(1.6, 0, 0.8))
+    box = bpy.context.active_object
+    box.name = "Box"
+    box.active_material = material("Ball", (0.32, 0.42, 0.55))
+    paint(build(sd.rect_points((1.25, -1.2), (1.95, 1.2)), 0.2, origin=(0, 0, 1.6), target=box.name,
+                attach='PARENT', bevel=0.02, free_only=True), (0.35, 0.75, 0.55))
+    paint(build(sd.gear_points((0, 0), 0.38, math.pi / 2, 10, 0.22), 0.12, origin=(1.6, -0.8, 0.5),
+                normal=(0, -1, 0), xaxis=(1, 0, 0), target=box.name, attach='PARENT', bevel=0.015,
+                free_only=True))
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    view((0.0, 0.0, 0.9), 7.2, (1.1, 0, 0.55))
+
 def shot_cog():
     """Sizing a cog: the wheel sets the teeth, the label says how many."""
     OVERLAY.hide()
@@ -335,8 +358,9 @@ def shot_cog():
 
 
 SHOT_LIST = [("01-draw", shot_draw), ("02-shape-library", shot_library), ("03-wrap-on-a-sphere", shot_wrap),
-             ("04-cog", shot_cog), ("05-on-a-face", shot_on_face), ("06-extrude", shot_extrude),
-             ("07-typed-length", shot_typed), ("08-results", shot_results)]
+             ("04-over-edges", shot_edges),
+             ("05-cog", shot_cog), ("06-on-a-face", shot_on_face), ("07-extrude", shot_extrude),
+             ("08-typed-length", shot_typed), ("09-results", shot_results)]
 
 
 def setup_ui():
