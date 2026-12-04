@@ -2319,7 +2319,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         key = tuple(ring)
         got = getattr(self, "_cross_cache", None)
         if got is None or got[0] != key:
-            got = (key, ring_crossings(ring) if len(ring) <= 1500 else set())
+            got = (key, ring_crossings(ring) if len(ring) <= 800 else set())
             self._cross_cache = got
         return got[1]
 
@@ -2993,7 +2993,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
         if len(pts) >= 2:
             closed = self.stage == 'EXTRUDE' or len(pts) >= 3
-            samples = self._wrap_samples(sample_outline(pts, 16, closed=True))
+            base = sample_outline(pts, 16, closed=True)
+            samples = self._wrap_samples(base)
             ring = [to_w(s[0]) for s in samples]
             open_samples = self._wrap_samples(sample_outline(pts, 16, closed=False), closed=False)
             open_line = [to_w(s[0]) for s in open_samples] + [to_w(pts[-1]["co"])]
@@ -3009,11 +3010,13 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 # so the shape stays readable instead of stacking up into a solid block.
                 _draw_tris(ring, list(tris), COL_FILL)
                 # edges that cross each other: the mesh would overlap itself
-                bad = self._crossings([q[0] for q in samples])
+                # checked on the plain outline (the extra wrap points can't add a crossing)
+                bad = self._crossings([q[0] for q in base])
                 if bad:
                     self.crossing = True
-                    n = len(ring)
-                    _draw_lines([w for i in bad for w in (ring[i], ring[(i + 1) % n])], COL_CROSS, 4.0)
+                    n = len(base)
+                    _draw_lines([w for i in bad for w in (to_w(base[i][0]), to_w(base[(i + 1) % n][0]))],
+                                COL_CROSS, 4.0)
 
             if self.stage == 'EXTRUDE':
                 loop = []
