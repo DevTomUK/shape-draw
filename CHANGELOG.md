@@ -8,6 +8,12 @@
   meshes. The surface and the wrapped points are now kept between changes (and re-read when the
   object changes), and the heavy maths uses numpy. A slider change on a wrapped shape takes
   about 20 ms, down from 0.2 to 0.9 s.
+- Smoother drawing on curved objects: the snap grid that bends over the surface no longer
+  recalculates as you move the mouse, and the first click on a very dense mesh is over twice as
+  quick.
+- A high Wrap Detail no longer uses huge amounts of memory (the top setting could use several
+  gigabytes on a large shape).
+- Edit Outline tells you if the object a shape was wrapped onto has been renamed or deleted.
 
 ## 0.3.0
 
