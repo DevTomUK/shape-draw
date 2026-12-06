@@ -13,8 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 4.2.0 is blender_version_min in the manifest; keep the newest release in the list too.
-        blender: ["4.2.0", "5.2.1"]
+        # 4.2.0 is blender_version_min in the manifest; 5.2.1 is the current LTS (the release zip
+        # is built with it); keep the newest release in the list too.
+        blender: ["4.2.0", "5.2.1", "5.3.0"]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -27,7 +28,8 @@ jobs:
           v=${{ matrix.blender }}
           url="https://download.blender.org/release/Blender${v%.*}/blender-${v}-linux-x64.tar.xz"
           # Unpack outside the checkout, or `extension build` would pack Blender into the zip
-          curl -fsSL "$url" | tar -xJ -C "$RUNNER_TEMP"
+          curl -fsSL --retry 4 --retry-delay 10 --retry-all-errors -o "$RUNNER_TEMP/blender.tar.xz" "$url"
+          tar -xJf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP"
           echo "BLENDER=$RUNNER_TEMP/blender-${v}-linux-x64/blender" >> "$GITHUB_ENV"
       - name: Check, test and build
         run: python make.py build

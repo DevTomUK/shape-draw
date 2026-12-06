@@ -500,4 +500,62 @@ assert sd.make_wrap(orb) is not w2                  # edited: read again
 m1 = sd.surface_map(w2, Vector((41, 0, 1)), Vector((0, 0, 1)), Vector((1, 0, 0)))
 assert sd.surface_map(w2, Vector((41, 0, 1)), Vector((0, 0, 1)), Vector((1, 0, 0))) is m1
 
+# 0.3.2: a walk keeps to the piece it started on (an eye in its socket isn't jumped onto)
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, location=(0, 0, 0))
+head = bpy.context.active_object
+bpy.ops.mesh.primitive_uv_sphere_add(radius=0.3, location=(0.75, 0, 0.75))  # an "eye" half sunk in
+eye = bpy.context.active_object
+with bpy.context.temp_override(active_object=head, selected_editable_objects=[head, eye]):
+    bpy.ops.object.join()
+bpy.context.view_layer.update()
+hw = sd.make_wrap(head)
+assert hw.islands is not None and len(set(hw.islands.tolist())) == 2
+hm = sd.SurfaceMap(hw, Vector((0, 0, 1.0)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+for du in (0.6, 0.8, 1.0, 1.2):
+    pt, _n = hm.point(du, 0.0)
+    assert abs(pt.length - 1.0) < 0.02, ("left the head for the eye", du, pt)  # always on the head
+res, ob = run(sd.star_points((0, 0), 0.9, math.pi / 2, 5, 0.5), 0.05, target=head.name, origin=(0, 0, 1.0))
+assert manifold(ob)
+
+# 0.3.2: a wrapped shape follows its object through a rename
+res, ob = run(sd.star_points((0, 0), 0.4, math.pi / 2, 5, 0.5), 0.05, target=head.name, origin=(0, 0, 1.0))
+assert sd.load_outline(ob)["wrap_target"] == head.name
+head.name = "RenamedHead"
+dl = sd.load_outline(ob)
+assert dl["wrap_target"] == "RenamedHead"
+sd.rebuild_from_outline(ob, dl)
+bpy.context.view_layer.update()
+assert all(abs((ob.matrix_world @ v.co).length - 1.0) < 0.07 for v in ob.data.vertices)  # still wrapped
+
+# 0.3.2: Text and Curve objects' surfaces are remembered between rebuilds too
+bpy.ops.object.text_add(location=(50, 0, 0))
+txt = bpy.context.active_object
+txt.data.extrude = 0.1
+bpy.context.view_layer.update()
+tw = sd.make_wrap(txt)
+assert tw.tree is not None and sd.make_wrap(txt) is tw
+txt.data.body = "Hi"
+bpy.context.view_layer.update()
+assert sd.make_wrap(txt) is not tw  # changed text: read again
+
+# 0.3.2: cuts and joins use the Manifold solver on closed objects (Blender 4.5+), Exact otherwise
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+bpy.ops.mesh.primitive_uv_sphere_add(radius=2.0, segments=64, ring_count=32)
+ball2 = bpy.context.active_object
+for org, nrm in (((0, 0, 2.0), (0, 0, 1)), ((0, 0, -2.0), (0, 0, -1)), ((2.0, 0, 0), (1, 0, 0))):
+    run(sd.circle_points((0, 0), 0.6), 0.4, attach='CUT', target=ball2.name, origin=org, normal=nrm)
+has_manifold = 'MANIFOLD' in {i.identifier for i in ball2.modifiers[0].bl_rna.properties['solver'].enum_items}
+print("SOLVERS", [m.solver for m in ball2.modifiers], "manifold available:", has_manifold)
+assert all(m.solver == ('MANIFOLD' if has_manifold else 'EXACT') for m in ball2.modifiers)
+v3 = volume(ball2)
+assert v3[1] and v3[0] < 4 / 3 * math.pi * 8 - 0.5  # three clean holes, watertight
+bpy.ops.mesh.primitive_monkey_add(location=(10, 0, 0))
+monkey = bpy.context.active_object
+assert not sd.is_closed(monkey, bpy.context.evaluated_depsgraph_get())
+run(sd.circle_points((0, 0), 0.2), 0.1, attach='CUT', target=monkey.name, origin=(10, -0.85, 0.2), normal=(0, -1, 0))
+assert monkey.modifiers[-1].solver == 'EXACT'  # an open mesh: Manifold would skip it
+
 print("ALL_OK")

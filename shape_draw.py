@@ -47,7 +47,7 @@ Edit Outline (E over a shape with the tool active, the tool header, or the Objec
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 3, 1),
+    "version": (0, 3, 2),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -55,6 +55,7 @@ bl_info = {
 }
 
 import math
+import time
 
 import bpy
 
@@ -74,6 +75,7 @@ try:  # only available inside Blender; the smoke test stubs bpy alone
     from gpu_extras.batch import batch_for_shader
     from mathutils import Matrix, Vector, geometry
     from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
 except ImportError:  # pragma: no cover
     pass
 
@@ -998,6 +1000,28 @@ SMOOTH_COS = math.cos(math.radians(30.0))
 CREASE_COS = math.cos(math.radians(14.9))  # a face this far off its vertex's average: a crease
 
 
+def mesh_islands(tris, n_verts):
+    """Connected piece of each triangle (numpy union-find: hook, then pointer-jump)."""
+    t = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    if not len(t):
+        return np.zeros(0, dtype=np.int64)
+    e0 = np.concatenate([t[:, 0], t[:, 1], t[:, 2]])
+    e1 = np.concatenate([t[:, 1], t[:, 2], t[:, 0]])
+    parent = np.arange(n_verts, dtype=np.int64)
+    for _round in range(200):
+        a, b = parent[e0], parent[e1]
+        diff = a != b
+        if not diff.any():
+            break
+        np.minimum.at(parent, np.maximum(a, b)[diff], np.minimum(a, b)[diff])
+        while True:  # every vertex straight to its root
+            jumped = parent[parent]
+            if np.array_equal(jumped, parent):
+                break
+            parent = jumped
+    return parent[t[:, 0]]
+
+
 def edge_aware_normals_np(me, nmat):
     """edge_aware_normals, all at once with numpy: a (triangles, 3 corners, xyz) array.
 
@@ -1135,9 +1159,14 @@ class SurfaceWrap:
                     self.reach = reach or max((hi - lo).length, 1e-3)
         finally:
             ob_eval.to_mesh_clear()
+        self.islands = None
+        self._island_trees = {}
         if len(self.tris):
             if np is not None:
                 self.tree = BVHTree.FromPolygons(self.verts.tolist(), self.tris.tolist())
+                self.islands = mesh_islands(self.tris, len(self.verts))
+                if len(self.islands) and self.islands.min() == self.islands.max():
+                    self.islands = None  # one piece: nothing to keep apart
             else:
                 self.tree = BVHTree.FromPolygons(self.verts, self.tris)
 
@@ -1168,14 +1197,34 @@ class SurfaceWrap:
             normal = -normal
         return normal
 
-    def nearest(self, p, ref=None):
-        """(point, smooth normal) of the surface closest to p, or None."""
-        if self.tree is None:
+    def nearest(self, p, ref=None, island=None):
+        """(point, smooth normal) of the surface closest to p, or None (on one piece, if given)."""
+        tree, tri_of = self.piece(island)
+        if tree is None:
             return None
-        loc, nor, idx, _dist = self.tree.find_nearest(p)
+        loc, nor, idx, _dist = tree.find_nearest(p)
         if loc is None:
             return None
-        return loc, self.normal_at(loc, nor, idx, ref)
+        return loc, self.normal_at(loc, nor, tri_of(idx), ref)
+
+    def island_at(self, p):
+        """The connected piece nearest p (None when the surface is all one piece)."""
+        if self.islands is None or self.tree is None:
+            return None
+        _loc, _nor, idx, _dist = self.tree.find_nearest(p)
+        return None if idx is None else int(self.islands[idx])
+
+    def piece(self, island):
+        """(BVH tree, local index -> triangle index) for one connected piece (or the whole)."""
+        if island is None or self.islands is None:
+            return self.tree, int
+        got = self._island_trees.get(island)
+        if got is None:
+            idx = np.flatnonzero(self.islands == island)
+            tree = BVHTree.FromPolygons(self.verts.tolist(), self.tris[idx].tolist())
+            got = (tree, lambda i, idx=idx: int(idx[i]))
+            self._island_trees[island] = got
+        return got
 
     def verts_near(self, p, radius):
         """The surface's vertices within `radius` of p."""
@@ -1187,11 +1236,12 @@ class SurfaceWrap:
         near = (Vector(self.verts[i]) for i in out)
         return [v for v in near if (v - p).length <= radius]
 
-    def ray(self, origin, direction):
-        """Where a view ray meets the surface (None if it misses)."""
-        if self.tree is None:
+    def ray(self, origin, direction, island=None):
+        """Where a view ray meets the surface (None if it misses), on one piece if given."""
+        tree, _tri_of = self.piece(island)
+        if tree is None:
             return None
-        loc, _nor, _idx, _dist = self.tree.ray_cast(origin, direction)
+        loc, _nor, _idx, _dist = tree.ray_cast(origin, direction)
         return loc
 
     def place(self, p, n, z):
@@ -1217,6 +1267,7 @@ class SurfaceMap:
         self.ok = False
         self.cache = {}
         self.sign = 1.0
+        self.island = None
         if wrap is None or wrap.tree is None:
             return
         n = Vector(n).normalized()
@@ -1229,6 +1280,9 @@ class SurfaceMap:
             if hit is None:
                 return
             self.origin, self.normal = hit
+            # Stay on the piece the drawing started on: an eye in its socket, a separate part
+            # close by, isn't jumped onto halfway (the walk carries straight on over the gap)
+            self.island = wrap.island_at(self.origin)
             raw = wrap.nearest(self.origin)
             # Which side of the surface the drawing is on: settled here once, not step by step
             # (at a square edge the next face's normal is side-on and could flip either way)
@@ -1297,8 +1351,12 @@ class SurfaceMap:
         return p, nrm, fu, fv
 
     def _near(self, q):
-        hit = self.wrap.nearest(q)
+        hit = self.wrap.nearest(q, island=self.island)
         return None if hit is None else (hit[0], hit[1] * self.sign)
+
+    def ray(self, origin, direction):
+        """Where a view ray meets the surface this map lies on."""
+        return self.wrap.ray(origin, direction, self.island)
 
     def point(self, du, dv):
         """(point, normal) on the surface for drawing coordinates (du, dv) from the anchor."""
@@ -1417,9 +1475,88 @@ def ring_crossings(poly, closed=True):
     return out
 
 
+def smoothed_normals(uvs, points, radius):
+    """Each point's surface normal averaged with its neighbours' within `radius` (measured
+    over the drawing), so heights can't cross in a crease tighter than the shape is thick."""
+    normals = [n for _p, n in points]
+    if radius <= 1e-9 or len(uvs) < 2:
+        return normals
+    kd = KDTree(len(uvs))
+    for i, (u, v) in enumerate(uvs):
+        kd.insert((u, v, 0.0), i)
+    kd.balance()
+    out = []
+    for (u, v), n in zip(uvs, normals, strict=True):
+        acc = Vector((0.0, 0.0, 0.0))
+        for _co, j, dist in kd.find_range((u, v, 0.0), radius):
+            w = 1.0 - dist / radius
+            acc += normals[j] * (w * w)
+        out.append(acc.normalized() if acc.length > 1e-9 and acc.dot(n) > 0 else n)
+    return out
+
+
+def relax_folds(keys, points, faces, smap, rounds=6, steps=8):
+    """Smooth out any patch of a wrapped shape that came out turned inside out.
+
+    On a lumpy or faceted surface (round a low-poly eye socket, say) neighbouring points
+    can take different ways over a ridge and cross over. Those faces are found by comparing
+    their way round on the surface with their way round in the drawing; the points around
+    them (not the outline) are relaxed over the surface until it lies flat again. A ball or
+    a cylinder never has any, so nothing moves there."""
+    if not faces:
+        return points
+    n = len(keys)
+    nbrs = [set() for _i in range(n)]
+    edge_use = {}
+    for f in faces:
+        for a, b in zip(f, f[1:] + f[:1], strict=True):
+            if a != b:
+                nbrs[a].add(b)
+                nbrs[b].add(a)
+                e = (a, b) if a < b else (b, a)
+                edge_use[e] = edge_use.get(e, 0) + 1
+    ring = {i for e, c in edge_use.items() if c == 1 for i in e}
+
+    def uv_area(f):
+        return sum(keys[a][0] * keys[b][1] - keys[b][0] * keys[a][1] for a, b in zip(f, f[1:] + f[:1], strict=True))
+
+    def folded():
+        bad = []
+        for f in faces:
+            ps = [points[i][0] for i in f]
+            nm = Vector((0.0, 0.0, 0.0))
+            for a, b in zip(ps, ps[1:] + ps[:1], strict=True):
+                nm += a.cross(b)
+            ref = sum((points[i][1] for i in f), Vector((0.0, 0.0, 0.0)))
+            if nm.dot(ref) * uv_area(f) < 0:
+                bad.append(f)
+        return bad
+
+    bad = folded()
+    if not bad:
+        return points
+    points = list(points)
+    for _round in range(rounds):
+        region = {i for f in bad for i in f}
+        for _grow in range(2):
+            region |= {j for i in region for j in nbrs[i]}
+        free = [i for i in region if i not in ring and nbrs[i]]
+        for _step in range(steps):
+            for i in free:
+                avg = sum((points[j][0] for j in nbrs[i]), Vector((0.0, 0.0, 0.0))) / len(nbrs[i])
+                hit = smap._near(avg)
+                if hit is not None:
+                    nrm = hit[1] if hit[1].dot(points[i][1]) >= 0 else -hit[1]
+                    points[i] = (hit[0], nrm)
+        bad = folded()
+        if not bad:
+            break
+    return points
+
+
 def wrap_mesh(me, matrix, smap, anchor, lift=0.0):
     """Move a flat-built shape's vertices onto the surface: walked out from the anchor,
-    heights along the surface's normal there."""
+    heights out from the surface, along its normal smoothed over about the shape's thickness."""
     if smap is None:
         return
     inv = matrix.inverted_safe()
@@ -1427,9 +1564,23 @@ def wrap_mesh(me, matrix, smap, anchor, lift=0.0):
     sx = (m3 @ Vector((1, 0, 0))).length or 1.0
     sy = (m3 @ Vector((0, 1, 0))).length or 1.0
     sz = (m3 @ Vector((0, 0, 1))).length or 1.0
+    keys, index, key_of = [], {}, []
     for v in me.vertices:
-        w = smap.place((v.co.x - anchor[0]) * sx, (v.co.y - anchor[1]) * sy, v.co.z * sz + lift)
-        v.co = inv @ w
+        key = (round((v.co.x - anchor[0]) * sx, 7), round((v.co.y - anchor[1]) * sy, 7))
+        if key not in index:
+            index[key] = len(keys)
+            keys.append(key)
+        key_of.append(index[key])
+    points = [smap.point(u, v) for u, v in keys]
+    zs = [v.co.z for v in me.vertices]
+    z0 = min(zs) if zs else 0.0
+    bottom = [[key_of[i] for i in f.vertices] for f in me.polygons
+              if all(abs(zs[i] - z0) < 1e-9 for i in f.vertices)]
+    points = relax_folds(keys, points, bottom, smap)
+    thick = max((abs(z) * sz for z in zs), default=0.0) + abs(lift)
+    normals = smoothed_normals(keys, points, thick * 3.0)
+    for v, i in zip(me.vertices, key_of, strict=True):
+        v.co = inv @ (points[i][0] + normals[i] * (v.co.z * sz + lift))
     me.update()
 
 
@@ -1497,6 +1648,36 @@ def parent_keep_world(context, obj, parent, world):
     obj.matrix_basis = world
 
 
+def is_closed(ob, depsgraph):
+    """Is the object's evaluated mesh closed (every edge between exactly two faces)?"""
+    ob_eval = ob.evaluated_get(depsgraph)
+    try:
+        me = ob_eval.to_mesh()
+    except RuntimeError:
+        return False
+    try:
+        if me is None or not len(me.polygons):
+            return False
+        if np is not None:
+            ei = np.empty(len(me.loops), dtype=np.int64)
+            me.loops.foreach_get("edge_index", ei)
+            return bool((np.bincount(ei, minlength=len(me.edges)) == 2).all())
+        use = [0] * len(me.edges)
+        for lp in me.loops:
+            use[lp.edge_index] += 1
+        return all(u == 2 for u in use)
+    finally:
+        ob_eval.to_mesh_clear()
+
+
+def pick_solver(mod, target, depsgraph):
+    """Blender 4.5's Manifold boolean when it can be used (it needs closed meshes, and skips
+    anything else without a word): far quicker, and clean where Exact leaves stray edges
+    with several cuts in one object. Exact otherwise. The shapes themselves are always closed."""
+    solvers = {i.identifier for i in mod.bl_rna.properties['solver'].enum_items}
+    mod.solver = 'MANIFOLD' if 'MANIFOLD' in solvers and is_closed(target, depsgraph) else 'EXACT'
+
+
 def join_into(context, obj, target):
     """Boolean-union obj (with its modifiers) into target's own mesh, then delete obj.
 
@@ -1505,7 +1686,9 @@ def join_into(context, obj, target):
     """
     mod = target.modifiers.new("ShapeDrawJoin", 'BOOLEAN')
     mod.operation = 'UNION'
-    mod.solver = 'EXACT'
+    mod.show_viewport = False  # judge the object without the union in it
+    pick_solver(mod, target, context.evaluated_depsgraph_get())
+    mod.show_viewport = True
     mod.object = obj
     try:
         with context.temp_override(object=target, active_object=target,
@@ -1529,6 +1712,7 @@ def join_into(context, obj, target):
 # ---------------------------------------------------------------------------
 
 OUTLINE_KEY = "shape_draw"
+WRAP_LINK = "shape_draw_wrap_ob"  # the object a shape is wrapped onto
 
 
 def store_outline(ob, points, height, output, resolution, free_only, bevel, bevel_segments, base_z, cut,
@@ -1550,6 +1734,13 @@ def store_outline(ob, points, height, output, resolution, free_only, bevel, beve
         "wrap_anchor": [float(v) for v in extra.get("wrap_anchor", (0.0, 0.0))],
         "wrap_method": str(extra.get("wrap_method", 'WALK')),
     }
+    # A real link to the object it's wrapped onto, which follows a rename (the name above is
+    # kept as well, for files from 0.3.0 / 0.3.1)
+    target = bpy.data.objects.get(extra.get("wrap_target") or "") if extra.get("wrap_target") else None
+    if target is not None:
+        ob[WRAP_LINK] = target
+    elif WRAP_LINK in ob:
+        del ob[WRAP_LINK]
 
 
 OUTLINE_EXTRA = ("fillet", "fillet_segments", "wrap_target", "wrap_detail", "lift", "sink", "wrap_anchor",
@@ -1578,6 +1769,9 @@ def load_outline(ob):
                  ("sink", False)):
         d.setdefault(k, v)
     d["wrap_anchor"] = tuple(d.get("wrap_anchor", (0.0, 0.0)))
+    link = ob.get(WRAP_LINK)
+    if link is not None and hasattr(link, "name") and not isinstance(link, str):
+        d["wrap_target"] = link.name  # renamed since: follow it
     d.setdefault("wrap_method", 'WALK')
     return d
 
@@ -1586,14 +1780,25 @@ _WRAPS = {}  # (object, cut ignored) -> (fingerprint, SurfaceWrap): re-read only
 
 
 def _fingerprint(ob_eval):
-    """Cheap test for "same surface as last time": vertex count, placement and positions."""
-    me = ob_eval.data if ob_eval.type == 'MESH' else None
-    if me is None or np is None:
+    """Cheap test for "same surface as last time": vertex count, placement and positions.
+    (Curves and text are turned into a mesh for a moment to read them.)"""
+    if np is None:
         return None
-    co = np.empty(len(me.vertices) * 3, dtype=np.float32)
-    me.vertices.foreach_get("co", co)
-    return (len(me.vertices), len(me.polygons), tuple(round(v, 6) for row in ob_eval.matrix_world for v in row),
-            hash(co.tobytes()))
+    temp = ob_eval.type != 'MESH'
+    try:
+        me = ob_eval.to_mesh() if temp else ob_eval.data
+    except RuntimeError:
+        return None
+    try:
+        if me is None:
+            return None
+        co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        return (len(me.vertices), len(me.polygons), tuple(round(v, 6) for row in ob_eval.matrix_world for v in row),
+                hash(co.tobytes()))
+    finally:
+        if temp:
+            ob_eval.to_mesh_clear()
 
 
 def make_wrap(target, ignore=None):
@@ -2108,7 +2313,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             obj.hide_render = True
             mod = target.modifiers.new("Cut", 'BOOLEAN')
             mod.operation = 'DIFFERENCE'
-            mod.solver = 'EXACT'
+            mod.show_viewport = False  # judge the object as it is, before this cut
+            pick_solver(mod, target, context.evaluated_depsgraph_get())
+            mod.show_viewport = True
             mod.object = obj
             result = target
         elif attach == 'JOIN':
@@ -2200,7 +2407,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         o, n, _x = plane or self.plane
         origin, direction = self._ray(context, mouse)
         smap = getattr(self, "smap", None)
-        hit = self.wrapper.ray(origin, direction) if smap is not None and (plane is None or plane is self.plane) \
+        hit = smap.ray(origin, direction) if smap is not None and (plane is None or plane is self.plane) \
             else None
         if hit is not None:  # on the surface: exactly where it was clicked
             du, dv = smap.coords(hit)
@@ -2263,7 +2470,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         """The wrapped object's vertex nearest the mouse (within SNAP_PX), in drawing coordinates."""
         mouse = (event.mouse_region_x, event.mouse_region_y)
         origin, direction = self._ray(context, mouse)
-        hit = self.wrapper.ray(origin, direction)
+        hit = self.smap.ray(origin, direction)
         if hit is None:
             return None
         rv = context.region_data
@@ -2946,13 +3153,28 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         sub = max(1, math.ceil(g / (self.smap.wrap.reach / 30)))
         seg = g / sub
         minor, major = [], []
+        # New bend points cost a walk each: work out ~10 ms worth a frame and fill in the rest
+        # over the next few, so the grid never holds the viewport up
+        smap, ax, ay = self.smap, self.wrap_anchor[0], self.wrap_anchor[1]
+        budget = time.perf_counter() + 0.010
+        pending = [False]
+
+        def at(xy):
+            du, dv = xy[0] - ax, xy[1] - ay
+            got = smap.cache.get((round(du, 7), round(dv, 7)))
+            if got is None:
+                if time.perf_counter() > budget:
+                    pending[0] = True
+                    return None
+                got = smap.point(du, dv)
+            return got[0] + got[1] * off
 
         def line(fixed, lo, hi, along_x, out):
             prev = None
             for t in range(lo * sub, hi * sub + 1):
                 xy = (t * seg, fixed) if along_x else (fixed, t * seg)
-                cur = self._pos(xy, off)
-                if prev is not None:
+                cur = at(xy)
+                if prev is not None and cur is not None:
                     out += [prev, cur]
                 prev = cur
 
@@ -2966,6 +3188,16 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             _draw_lines(major, (1.0, 1.0, 1.0, 0.35), 1.0)
         finally:
             gpu.state.depth_test_set('NONE')
+        if pending[0]:  # come back for the rest
+            area = bpy.context.area
+
+            def again():
+                try:
+                    area.tag_redraw()
+                except ReferenceError:
+                    pass
+                return None
+            bpy.app.timers.register(again, first_interval=0.02)
 
     def _draw_face_highlight(self):
         """Outline the face the shape will be drawn on (hovered, then locked)."""
@@ -3436,7 +3668,7 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
         direction = view3d_utils.region_2d_to_vector_3d(context.region, context.region_data, mouse)
         inv = self._matrix().inverted_safe()
         smap = getattr(self, "smap", None)
-        hit = self.wrapper.ray(origin, direction) if smap is not None else None
+        hit = smap.ray(origin, direction) if smap is not None else None
         if hit is not None:  # on the surface: exactly where it was clicked
             du, dv = smap.coords(hit)
             ax, ay = self.d["wrap_anchor"]
@@ -3619,6 +3851,20 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
         context.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
+    def _check_cut_solvers(self, context):
+        """A Manifold cut stops cutting, without a word, if the object it's in has been opened
+        up since. Put any such cut back on Exact."""
+        for ob in context.scene.objects:
+            for mod in getattr(ob, "modifiers", []):
+                if mod.type == 'BOOLEAN' and mod.object is self.ob and mod.solver == 'MANIFOLD':
+                    mod.show_viewport = False
+                    try:
+                        closed = is_closed(ob, context.evaluated_depsgraph_get())
+                    finally:
+                        mod.show_viewport = True
+                    if not closed:
+                        mod.solver = 'EXACT'
+
     def _end(self, context, keep):
         _RUNNING[0] = False
         bpy.types.SpaceView3D.draw_handler_remove(self._h3d, 'WINDOW')
@@ -3631,6 +3877,8 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
                           self.d["free_only"], self.d["bevel"], self.d["bevel_segments"],
                           self.d["base_z"], self.d["cut"], self.d["taper"], self.d["symmetric"],
                           **outline_extra(self.d))
+            if self.d["cut"]:
+                self._check_cut_solvers(context)
             if self.ob.data is not self.original_data and self.original_data.users == 0:
                 if isinstance(self.original_data, bpy.types.Mesh):
                     bpy.data.meshes.remove(self.original_data)

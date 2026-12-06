@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.2
+
+- Better wrapping on lumpy, organic surfaces (Suzanne, sculpts). A shape now stays on the piece
+  of the object it was started on, so it no longer jumps onto an eye in its socket or a
+  separate part close by. Its height directions are smoothed over about its thickness, so a
+  thick shape no longer folds through itself in a tight crease, and any patch of a wrapped shape
+  that comes out turned inside out on a faceted surface is smoothed back flat.
+- Wrapped shapes keep a real link to the object they're wrapped onto, so renaming that object
+  no longer stops Edit Outline from wrapping them.
+- Cuts and joins use Blender's Manifold boolean (Blender 4.5 and newer) when the object is
+  closed: much quicker, and clean where several wrapped cuts in one object could leave stray
+  edges. Open meshes still use Exact, and Edit Outline switches a cut back to Exact if its
+  object has been opened up since.
+- Curve and Text objects you draw on are remembered between redo-panel changes too.
+- The snap grid that bends over a curved surface fills in over a few frames instead of pausing
+  the viewport the first time it appears.
+- Tested on Blender 5.3.
+
 ## 0.3.1
 
 - Much faster redo panel on wrapped shapes (thanks for the report, Anton). Changing Height,
