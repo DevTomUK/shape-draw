@@ -9,7 +9,7 @@ import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK'):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=()):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -19,6 +19,7 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     f.points = [type("P", (), p) for p in points]
     for p in f.points:
         p.co, p.h_in, p.h_out = p.co, p.h_in, p.h_out
+    f.rings = [type("R", (), {"points": [type("P", (), p) for p in ring]}) for ring in rings]
     f.plane_origin, f.plane_normal, f.plane_xaxis = origin, normal, (1, 0, 0)
     f.height, f.output, f.bevel, f.bevel_segments, f.resolution = height, output, bevel, 2, 12
     f.bevel_free_only = free_only
@@ -220,10 +221,10 @@ assert ob.matrix_world == before_matrix and len(ob.data.materials) == mats
 
 # the edit operator's own steps, on a fake self
 E = sd.VIEW3D_OT_shape_draw_edit
-F = type("FE", (), {k: v for k, v in E.__dict__.items() if callable(v)})
+F = type("FE", (), {k: v for k, v in E.__dict__.items() if callable(v) or isinstance(v, property)})
 f = F()
 f.ob, f.d = ob, sd.load_outline(ob)
-f.pts = [dict(q) for q in f.d["points"]]
+f.outlines, f.ring_i = [[dict(q) for q in f.d["points"]]], 0
 f.original_data = ob.data
 f.report = lambda lvl, msg: print("REPORT", lvl, msg)
 i = f._insert(0, 0.5)                    # click the bottom edge: new corner in the middle
@@ -352,13 +353,13 @@ for mode, (_name, icon, family, _count, _amount, _tip) in sd.SHAPES.items():
 res, ob = run(sd.rect_points((0, 0), (2, 2)), 1.0)
 f = F()
 f.ob, f.d = ob, sd.load_outline(ob)
-f.pts = [dict(q) for q in f.d["points"]]
+f.outlines, f.ring_i = [[dict(q) for q in f.d["points"]]], 0
 f.original_data = ob.data
 f.report = lambda lvl, msg: print("REPORT", lvl, msg)
 f.hover = ('POINT', 0)
-assert f._fillet_targets() == {0}
+assert f._fillet_targets() == [{0}]
 f.hover = None
-assert f._fillet_targets() == {0, 1, 2, 3}
+assert f._fillet_targets() == [{0, 1, 2, 3}]
 f.pts = sd.fillet_points(f.pts, 0.5)
 f._set_symmetric(True)
 f.d["taper"] = 0.5
@@ -567,5 +568,126 @@ monkey = bpy.context.active_object
 assert not sd.is_closed(monkey, bpy.context.evaluated_depsgraph_get())
 run(sd.circle_points((0, 0), 0.2), 0.1, attach='CUT', target=monkey.name, origin=(10, -0.85, 0.2), normal=(0, -1, 0))
 assert monkey.modifiers[-1].solver == 'EXACT'  # an open mesh: Manifold would skip it
+
+# 0.4: holes and separate pieces (even-odd, like a font)
+import numpy as np
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+rev = lambda pts: [dict(p, h_in=p["h_out"], h_out=p["h_in"]) for p in pts[::-1]]
+cp = lambda xy: {"co": xy, "h_in": xy, "h_out": xy, "smooth": False}
+sq = lambda x, y, s: [cp((x, y)), cp((x + s, y)), cp((x + s, y + s)), cp((x, y + s))]
+R, r, h = 1.0, 0.4, 0.5
+washer = math.pi * (R * R - r * r) * h
+res, ob = run(sd.circle_points((0, 0), R), h, rings=[sd.circle_points((0, 0), r)])
+v = volume(ob)
+print("WASHER", res, v, round(washer, 4), len(ob.data.vertices))
+assert res == {'FINISHED'} and v[1] and manifold(ob) and abs(v[0] - washer) < 0.02
+res, ob = run(rev(sd.circle_points((0, 0), R)), h, rings=[rev(sd.circle_points((0, 0), r))])
+assert abs(volume(ob)[0] - v[0]) < 1e-4  # drawn either way round, the same solid
+res, ob = run(sq(0, 0, 1), 1.0, rings=[sq(3, 0, 2)])
+print("PIECES", volume(ob), tuple(ob.location))
+assert volume(ob) == (5.0, True) and abs(ob.location.x - 2.5) < 1e-9 and abs(ob.location.y - 1.0) < 1e-9
+res, ob = run(sq(0, 0, 4), 1.0, rings=[sq(1, 1, 2), sq(1.5, 1.5, 1)])  # an island in the hole
+assert volume(ob) == (13.0, True) and manifold(ob)
+res, ob = run(sq(0, 0, 4), 1.0, rings=[sq(1, 1, 2)], taper=0.5)
+assert manifold(ob) and abs(volume(ob)[0] - 12 * (1 - 0.5 + 0.25 / 3)) < 1e-4
+res, ob = run(sq(0, 0, 4), 1.0, rings=[sq(1, 1, 2)], taper=0.0)  # can't come to a point round a hole
+assert manifold(ob) and volume(ob)[1] and abs(volume(ob)[0] - 12 / 3) < 0.01
+res, ob = run(sq(0, 0, 4), 1.0, rings=[sq(1, 1, 2)], symmetric=True)
+assert volume(ob) == (24.0, True) and manifold(ob)
+res, ob = run(sd.circle_points((0, 0), R), h, rings=[sd.circle_points((0, 0), r)], fillet=0.1, bevel=0.05,
+              free_only=True)
+print("WASHER_FILLET", volume(ob))
+assert manifold(ob) and volume(ob)[1] and volume(ob)[0] > washer
+# stored, loaded and rebuilt with its hole
+res, ob = run(sd.circle_points((0, 0), R), h, rings=[sd.circle_points((0, 0), r)])
+d = sd.load_outline(ob)
+assert len(d["holes"]) == 1 and len(d["holes"][0]) == 4 and "hole_sizes" not in d
+d["height"] = 2 * h
+sd.rebuild_from_outline(ob, d)
+assert abs(volume(ob)[0] - 2 * washer) < 0.04 and manifold(ob)
+sd.store_outline(ob, d["points"], d["height"], d["output"], d["resolution"], d["free_only"], d["bevel"],
+                 d["bevel_segments"], d["base_z"], d["cut"], d["taper"], d["symmetric"], **sd.outline_extra(d))
+assert sd.load_outline(ob)["holes"] == d["holes"]
+legacy = dict(ob["shape_draw"].to_dict())
+del legacy["holes"], legacy["hole_sizes"]
+ob["shape_draw"] = legacy
+assert sd.load_outline(ob)["holes"] == []  # outlines saved before 0.4
+# Curve output: a spline per outline, Blender's fill leaves the hole open
+res, ob = run(sd.circle_points((0, 0), R), h, output='CURVE', rings=[sd.circle_points((0, 0), r)])
+print("CURVE_HOLE", len(ob.data.splines), volume(ob))
+assert len(ob.data.splines) == 2 and abs(volume(ob)[0] - washer) < 0.03
+# a corner point with curved edges either side keeps its handles in a curve (a cog's rounded gaps)
+bent = [cp((0, 0)), dict(cp((2, 0)), h_out=(2.5, 0.5)), dict(cp((2, 1)), h_in=(2.5, 0.5)), cp((0, 1))]
+res, ob = run(bent, 0.5, output='CURVE')
+bp = ob.data.splines[0].bezier_points
+assert bp[1].handle_right_type == 'FREE' and ((bp[1].handle_right - bp[1].co).xy - Vector((0.5, 0.5))).length < 1e-6
+res, ob = run(bent, 0.5)
+mesh_vol = volume(ob)[0]
+res, ob = run(bent, 0.5, output='CURVE')
+assert abs(volume(ob)[0] - mesh_vol) < 0.01  # the same bulge either way
+# wrapped onto a ball, hole and all
+bpy.ops.mesh.primitive_uv_sphere_add(radius=2.0, segments=64, ring_count=32, location=(20, 0, 0))
+ball3 = bpy.context.active_object
+res, ob = run(sd.circle_points((0, 0), 1.2), 0.3, rings=[sd.circle_points((0, 0), 0.5)], target=ball3.name,
+              origin=(20, 0, 2.0))
+bpy.context.view_layer.update()
+rr = [(ob.matrix_world @ vv.co - ball3.location).length for vv in ob.data.vertices]
+print("WRAP_HOLE", len(ob.data.vertices), round(min(rr), 4), round(max(rr), 4))
+assert sd.load_outline(ob)["wrap_target"] == ball3.name and manifold(ob) and volume(ob)[1]
+assert abs(min(rr) - 2.0) < 0.01 and abs(max(rr) - 2.3) < 0.01
+hole_r = min(math.hypot((ob.matrix_world @ vv.co).x - 20, (ob.matrix_world @ vv.co).y) for vv in ob.data.vertices)
+assert hole_r > 0.45  # the hole stays open: nothing near the middle
+# cut with a hole: a ring-shaped groove
+cube = fresh_cube()
+before = volume(cube)[0]
+run(sd.circle_points((0, 0), 0.6), 0.5, attach='CUT', target=cube.name, origin=(0, 0, 1),
+    rings=[sd.circle_points((0, 0), 0.3)])
+groove = before - volume(cube)[0]
+print("GROOVE", round(groove, 4), round(math.pi * 0.27 * 0.5, 4))
+assert abs(groove - math.pi * 0.27 * 0.5) < 0.02
+# UVs: real-world scale, nothing overlapping, seams round the caps and down each wall
+res, ob = run(sd.circle_points((0, 0), R), h, rings=[sd.circle_points((0, 0), r)])
+me = ob.data
+assert me.uv_layers.get("UVMap") is not None and any(e.use_seam for e in me.edges)
+me.calc_loop_triangles()
+uvl = me.uv_layers["UVMap"].data
+tri_uv = np.array([[tuple(uvl[li].uv) for li in t.loops] for t in me.loop_triangles])
+tri_xyz = np.array([[tuple(me.vertices[vi].co) for vi in t.vertices] for t in me.loop_triangles])
+e1, e2 = tri_uv[:, 1] - tri_uv[:, 0], tri_uv[:, 2] - tri_uv[:, 0]
+uv_area = np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]) / 2
+xyz_area = np.linalg.norm(np.cross(tri_xyz[:, 1] - tri_xyz[:, 0], tri_xyz[:, 2] - tri_xyz[:, 0]), axis=1) / 2
+assert np.allclose(uv_area, xyz_area, atol=1e-5)  # straight walls and flat caps: true scale
+lo, hi = tri_uv.reshape(-1, 2).min(0), tri_uv.reshape(-1, 2).max(0)
+gx, gy = np.meshgrid(np.linspace(lo[0], hi[0], 301)[1:-1], np.linspace(lo[1], hi[1], 301)[1:-1])
+P = np.stack([gx.ravel(), gy.ravel()], 1)
+cover = np.zeros(len(P), dtype=np.int32)
+for a, b, cc in tri_uv:
+    d1 = (b[0] - a[0]) * (P[:, 1] - a[1]) - (b[1] - a[1]) * (P[:, 0] - a[0])
+    d2 = (cc[0] - b[0]) * (P[:, 1] - b[1]) - (cc[1] - b[1]) * (P[:, 0] - b[0])
+    d3 = (a[0] - cc[0]) * (P[:, 1] - cc[1]) - (a[1] - cc[1]) * (P[:, 0] - cc[0])
+    e = 1e-9
+    cover += ((d1 > e) & (d2 > e) & (d3 > e)) | ((d1 < -e) & (d2 < -e) & (d3 < -e))
+print("UV_OVERLAP", int((cover > 1).sum()), "of", int((cover > 0).sum()))
+assert (cover > 1).sum() == 0 and (cover > 0).sum() > 0
+
+# Edit Outline on a shape with a hole: the hole is edited like any outline, and can go
+res, ob = run(sd.rect_points((0, 0), (4, 4)), 1.0, rings=[sd.rect_points((1, 1), (3, 3))])
+f = F()
+f.ob, f.d = ob, sd.load_outline(ob)
+f.outlines = [[dict(q) for q in f.d["points"]]] + [[dict(q) for q in h] for h in f.d["holes"]]
+f.ring_i = 1
+f.original_data = ob.data
+f.report = lambda lvl, msg: print("REPORT", lvl, msg)
+f.hover = None
+assert [len(s) for s in f._fillet_targets()] == [4, 4]
+f.pts = [dict(q, co=(q["co"][0] * 0.5, q["co"][1] * 0.5), h_in=(q["co"][0] * 0.5, q["co"][1] * 0.5),
+              h_out=(q["co"][0] * 0.5, q["co"][1] * 0.5)) for q in f.pts]  # the hole shrinks to 1 x 1
+f._rebuild()
+assert volume(ob) == (15.0, True) and len(f.d["holes"]) == 1
+assert f._delete(0) and len(f.outlines) == 2 and len(f.pts) == 3  # a triangle now
+assert f._delete(0) and len(f.outlines) == 1 and f.ring_i == 0  # too few corners left: the hole goes
+f._rebuild()
+assert volume(ob) == (16.0, True) and f.d["holes"] == []
 
 print("ALL_OK")

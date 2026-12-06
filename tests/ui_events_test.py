@@ -775,6 +775,87 @@ def fillet_check_base():
           ob and dims(ob))
 
 
+def hole_draw():
+    """A 3 x 2 outline, H, a 1 x 1 outline inside it (a hole), H, C and a circle beside it (a
+    piece), H and RMB (back to the height, nothing added), then the height."""
+    s = bpy.context.scene.shape_draw
+    s.snap_step = 0.25
+    s.mode = 'OUTLINE'
+    state["names"] = {o.name for o in bpy.data.objects}
+    outer = [px(2, -0.5), px(5, -0.5), px(5, 1.5), px(2, 1.5)]
+    move(outer[0])
+    for xy in outer + outer[:1]:
+        click(xy)                   # back on the first point: closes, starts extruding
+    key('H', outer[0])
+    inner = [px(3, 0), px(4, 0), px(4, 1), px(3, 1)]
+    for xy in inner + inner[:1]:
+        click(xy)
+    key('H', inner[0])
+    c = px(1.25, -1.25)
+    key('C', c)
+    drag(c, px(1.75, -1.25))
+    key('H', c)
+    key('RIGHTMOUSE', c)
+    type_text("1", c)
+    key('RET', c)
+
+
+def hole_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    check("holes: one object, with a hole and a piece beside it", len(new) == 1 and d is not None
+          and len(d["holes"]) == 2, (len(new), d and [len(h) for h in d["holes"]]))
+    v = volume(ob) if ob else 0.0
+    check("holes: 3 x 2 less the 1 x 1 hole, plus the round piece", abs(v - (5 + math.pi * 0.25)) < 0.02, v)
+    check("holes: no modal left", not modal_ops(), modal_ops())
+    bpy.context.scene.shape_draw.mode = 'OUTLINE'
+    state["holes"], state["holes_v"] = (ob.name, v) if ob else ("", 0.0)
+    ops = bpy.context.window_manager.operators
+    op = ops[-1] if len(ops) else None
+    check("holes: the redo panel holds them", op is not None and op.bl_idname == "VIEW3D_OT_shape_draw"
+          and [len(r.points) for r in op.rings] == [4, 4], op and [len(r.points) for r in op.rings])
+    if op is not None:  # what the redo panel does: change a setting, undo, run again
+        op.height = 2.0
+        win, area, region = ui()
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.ed.undo_redo()
+
+
+def hole_redo_check():
+    obs = [o for o in bpy.data.objects if sd.load_outline(o) and len(sd.load_outline(o)["holes"]) == 2]
+    v = volume(obs[0]) if len(obs) == 1 else 0.0
+    check("holes: redone twice as tall, holes and all", len(obs) == 1 and abs(v - 2 * state["holes_v"]) < 0.02,
+          (len(obs), v))
+    if len(obs) == 1:
+        state["holes"], state["holes_v"] = obs[0].name, v
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def hole_edit():
+    """E over the shape, then drag the hole's top right corner 0.5 to the right."""
+    ob = bpy.data.objects[state["holes"]]
+    d = sd.load_outline(ob)
+    W = ob.matrix_world
+    lp = lambda x, y: px(*(W @ Vector((x, y, d["base_z"])))[:])
+    hole = next(h for h in d["holes"] if len(h) == 4 and not any(q["smooth"] for q in h))
+    x, y = max((q["co"] for q in hole), key=lambda co: co[0] + co[1])
+    bpy.context.scene.shape_draw.use_snap = False
+    move(px(2.5, 1.0, 1.0))
+    key('E', px(2.5, 1.0, 1.0))
+    drag(lp(x, y), lp(x + 0.5, y))
+    key('RET', lp(x + 0.5, y))
+
+
+def hole_edit_check():
+    bpy.context.scene.shape_draw.use_snap = True
+    ob = bpy.data.objects[state["holes"]]
+    d = sd.load_outline(ob)
+    v = volume(ob)
+    check("holes: Edit Outline drags a corner of the hole (it gets 0.25 bigger)", not modal_ops()
+          and len(d["holes"]) == 2 and abs(v - (state["holes_v"] - 0.5)) < 0.02, (modal_ops(), v))
+
+
 def face_hover():
     """Hovering over the block's side with the tool highlights that face before any click."""
     move(px(8.0, 0.2, 1.0))
@@ -811,7 +892,7 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
          switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
          fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
-         fillet_check_base, preview_step,
+         fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, preview_step,
          preview_check]
 
 
