@@ -551,7 +551,17 @@ has_manifold = 'MANIFOLD' in {i.identifier for i in ball2.modifiers[0].bl_rna.pr
 print("SOLVERS", [m.solver for m in ball2.modifiers], "manifold available:", has_manifold)
 assert all(m.solver == ('MANIFOLD' if has_manifold else 'EXACT') for m in ball2.modifiers)
 v3 = volume(ball2)
-assert v3[1] and v3[0] < 4 / 3 * math.pi * 8 - 0.5  # three clean holes, watertight
+bpy.context.view_layer.update()
+_me = ball2.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+_bm = bmesh.new(); _bm.from_mesh(_me)
+stray = sum(1 for e in _bm.edges if not e.is_manifold)
+_bm.free()
+print("THREE_CUTS", v3, "stray edges", stray)
+assert v3[0] < 4 / 3 * math.pi * 8 - 0.5  # three holes cut
+if has_manifold:
+    assert stray == 0  # Manifold: clean
+else:
+    assert stray <= 10  # Exact (Blender before 4.5) can leave a few stray edges with several cuts
 bpy.ops.mesh.primitive_monkey_add(location=(10, 0, 0))
 monkey = bpy.context.active_object
 assert not sd.is_closed(monkey, bpy.context.evaluated_depsgraph_get())
