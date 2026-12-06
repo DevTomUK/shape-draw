@@ -9,7 +9,7 @@ import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=()):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=(), surface_material=''):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -27,6 +27,7 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     f.taper, f.symmetric = taper, symmetric
     f.wrap, f.wrap_detail, f.fillet, f.fillet_segments = wrap, 32, fillet, 4
     f.wrap_method = method
+    f.use_surface_material, f.surface_material = bool(surface_material), surface_material
     f.report = lambda lvl, msg: print("REPORT", lvl, msg)
     sd._point_dict = lambda p: {"co": p.co, "h_in": p.h_in, "h_out": p.h_out, "smooth": p.smooth}
     res = op_cls.execute(f, bpy.context)
@@ -689,5 +690,44 @@ assert f._delete(0) and len(f.outlines) == 2 and len(f.pts) == 3  # a triangle n
 assert f._delete(0) and len(f.outlines) == 1 and f.ring_i == 0  # too few corners left: the hole goes
 f._rebuild()
 assert volume(ob) == (16.0, True) and f.d["holes"] == []
+
+# 0.4: the material of the face it was drawn on
+cube = fresh_cube()
+for nm in ("A", "B", "Top"):
+    cube.data.materials.append(bpy.data.materials.get(nm) or bpy.data.materials.new(nm))
+for p in cube.data.polygons:
+    p.material_index = 2 if p.normal.z > 0.9 else 0
+res, ob = run(inner, 0.5, target=cube.name, origin=(0, 0, 1), surface_material="Top")
+assert [m.name for m in ob.data.materials] == ["Top"]
+res, ob = run(inner, 0.5, target=cube.name, origin=(0, 0, 1))  # turned off
+assert len(ob.data.materials) == 0
+res, ob = run(inner, 0.5, target=cube.name, origin=(0, 0, 1), output='CURVE', surface_material="Top")
+assert [m.name for m in ob.data.materials] == ["Top"]
+def faces_where(ob, test):
+    bpy.context.view_layer.update()
+    me = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+    names = [ob.material_slots[p.material_index].material.name if p.material_index < len(ob.material_slots)
+             and ob.material_slots[p.material_index].material else None for p in me.polygons if test(p)]
+    return names
+cube = fresh_cube()
+for nm in ("A", "B", "Top"):
+    cube.data.materials.append(bpy.data.materials[nm])
+for p in cube.data.polygons:
+    p.material_index = 2 if p.normal.z > 0.9 else 0
+run(inner, 0.5, attach='JOIN', target=cube.name, origin=(0, 0, 1), surface_material="Top")
+raised = faces_where(cube, lambda p: p.center.z > 1.01)
+print("JOIN_MATERIALS", sorted(set(raised)), len(cube.material_slots))
+assert raised and set(raised) == {"Top"} and len(cube.material_slots) == 3
+cube = fresh_cube()
+for nm in ("A", "B", "Top"):
+    cube.data.materials.append(bpy.data.materials[nm])
+for p in cube.data.polygons:
+    p.material_index = 2 if p.normal.z > 0.9 else 0
+run(inner, 0.5, attach='CUT', target=cube.name, origin=(0, 0, 1), surface_material="Top")
+floor = faces_where(cube, lambda p: abs(p.center.z - 0.5) < 1e-3 and p.normal.z > 0.9)
+walls = faces_where(cube, lambda p: 0.5 < p.center.z < 0.99 and abs(p.normal.z) < 0.1 and abs(p.center.x) < 0.51
+                    and abs(p.center.y) < 0.51)
+print("CUT_MATERIALS", sorted(set(floor)), sorted(set(walls)), cube.modifiers[-1].solver)
+assert floor and set(floor) == {"Top"} and walls and set(walls) == {"Top"}
 
 print("ALL_OK")

@@ -856,6 +856,33 @@ def hole_edit_check():
           and len(d["holes"]) == 2 and abs(v - (state["holes_v"] - 0.5)) < 0.02, (modal_ops(), v))
 
 
+def mat_draw():
+    """A cube whose top face has its own material; a circle drawn on that face picks it up."""
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(9, 2, 0.5))
+    cube = bpy.context.active_object
+    cube.name = "Painted"
+    cube.data.materials.append(bpy.data.materials.new("Side"))
+    cube.data.materials.append(bpy.data.materials.new("Paint"))
+    for p in cube.data.polygons:
+        p.material_index = 1 if p.normal.z > 0.9 else 0
+    state["names"] = {o.name for o in bpy.data.objects}
+    bpy.context.scene.shape_draw.mode = 'CIRCLE'
+    c = px(9, 2, 1)
+    move(c)
+    drag(c, px(9.3, 2, 1))
+    type_text(".25", c)
+    key('RET', c)
+
+
+def mat_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    check("material: the shape gets the face's material", ob is not None
+          and [m.name for m in ob.data.materials] == ["Paint"], ob and [m.name for m in ob.data.materials])
+    check("material: and a UV map", ob is not None and ob.data.uv_layers.get("UVMap") is not None)
+    bpy.context.scene.shape_draw.mode = 'OUTLINE'
+
+
 def face_hover():
     """Hovering over the block's side with the tool highlights that face before any click."""
     move(px(8.0, 0.2, 1.0))
@@ -892,7 +919,7 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
          switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
          fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
-         fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, preview_step,
+         fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, mat_draw, mat_check, preview_step,
          preview_check]
 
 

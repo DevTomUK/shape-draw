@@ -921,23 +921,25 @@ def _cap(bm, rings, coords, z, spacing, top):
         starts.append(at)
         at += len(poly)
     edges = [(s + k, s + (k + 1) % len(poly)) for s, poly in zip(starts, coords, strict=True) for k in range(len(poly))]
-    outers = [list(range(s, s + len(poly))) for s, poly, d in zip(starts, coords, ring_depths(coords), strict=True)
-              if d % 2 == 0]
-    try:  # type 1: only the triangles inside the outer rings come back (holes are dropped below)
-        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], edges, outers, 1, 1e-9)
+    # every ring given counter-clockwise: the triangulator counts a clockwise one as covering
+    # what's outside it
+    loops = [list(range(s, s + len(poly)))[::1 if signed_area(poly) > 0 else -1]
+             for s, poly in zip(starts, coords, strict=True)]
+    try:  # type 1: only triangles inside the rings come back, each with the rings it's inside
+        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], edges, loops, 1, 1e-9)
     except Exception:
         out = None
     if out is None or len(out[0]) != len(pts):  # it had to add points
         if len(rings) == 1:
             return [bm.faces.new(rings[0] if top else rings[0][::-1])]
         return []
-    boxed = [(poly, _bbox(poly)) for poly in coords]
-    nested = any(d for d in ring_depths(coords))  # with nothing nested every triangle is solid
     remap = [ids[0] if ids else -1 for ids in out[3]]
     verts += [bm.verts.new((x, y, z)) for x, y in inner]
     tiny = (spacing if spacing > 0 else 1e-3) ** 2 * 1e-6
     faces = []
-    for tri in out[2]:
+    for tri, inside in zip(out[2], out[5], strict=True):
+        if len(inside) % 2 == 0:  # even-odd: solid inside 1 ring (or 3: a piece in a hole), open inside 2
+            continue
         idx = [remap[t] for t in tri]
         if -1 in idx or len(idx) != 3:
             continue
@@ -945,11 +947,6 @@ def _cap(bm, rings, coords, z, spacing, top):
         cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])
         if abs(cross) < tiny:  # three points along one straight run of a rim
             continue
-        if nested:  # even-odd: solid inside 1 ring (or 3: a piece in a hole), open inside 2
-            cx, cy = (p0[0] + p1[0] + p2[0]) / 3, (p0[1] + p1[1] + p2[1]) / 3
-            if sum(1 for poly, b in boxed if b[0] <= cx <= b[1] and b[2] <= cy <= b[3]
-                   and point_in_poly((cx, cy), poly)) % 2 == 0:
-                continue
         a, b, c = (verts[i] for i in idx)
         try:
             faces.append(bm.faces.new((a, b, c) if (cross > 0) == top else (a, c, b)))
@@ -1914,6 +1911,13 @@ def pick_solver(mod, target, depsgraph):
     mod.solver = 'MANIFOLD' if 'MANIFOLD' in solvers and is_closed(target, depsgraph) else 'EXACT'
 
 
+def match_materials(mod, obj):
+    """A shape with a material (the surface's): its faces keep it in the object it joins or
+    cuts, through the object's own slot for that material (added if it has none)."""
+    if any(m is not None for m in obj.data.materials) and hasattr(mod, "material_mode"):
+        mod.material_mode = 'TRANSFER'
+
+
 def join_into(context, obj, target):
     """Boolean-union obj (with its modifiers) into target's own mesh, then delete obj.
 
@@ -1922,6 +1926,7 @@ def join_into(context, obj, target):
     """
     mod = target.modifiers.new("ShapeDrawJoin", 'BOOLEAN')
     mod.operation = 'UNION'
+    match_materials(mod, obj)
     mod.show_viewport = False  # judge the object without the union in it
     pick_solver(mod, target, context.evaluated_depsgraph_get())
     mod.show_viewport = True
@@ -2375,6 +2380,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                                        "best on lumpy, organic surfaces")))
     wrap_detail: IntProperty(name="Wrap Detail", description="How many points across the shape bend with the surface",
                              default=32, min=4, max=256)
+    use_surface_material: BoolProperty(
+        name="Surface Material",
+        description="Give a shape drawn on an object the material of the face it was drawn on",
+        default=True)
     output: EnumProperty(
         name="Result", default='MESH',
         items=(('MESH', "Mesh", "A solid mesh"),
@@ -2402,6 +2411,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     # Captured shape (filled by the modal, replayed by the redo panel).
     target: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    surface_material: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})  # of the face it was drawn on
     points: CollectionProperty(type=ShapeDrawPoint, options={'HIDDEN', 'SKIP_SAVE'})
     rings: CollectionProperty(type=ShapeDrawRing, options={'HIDDEN', 'SKIP_SAVE'})  # holes, more pieces
     plane_origin: FloatVectorProperty(size=3, options={'HIDDEN', 'SKIP_SAVE'})
@@ -2434,6 +2444,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         row.prop(self, "output")
         as_mesh = self.output == 'MESH' or (self.attach in {'JOIN', 'CUT'} and target is not None)
         if target is not None:
+            row = layout.row()
+            row.active = bool(self.surface_material)
+            row.prop(self, "use_surface_material")
             row = layout.row()
             row.active = as_mesh
             row.prop(self, "wrap")
@@ -2546,6 +2559,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 wrap_mesh(data, mat, smap, anchor, lift)
             wrapped_on = target.name if wrap is not None else ""
 
+        surface = bpy.data.materials.get(getattr(self, "surface_material", "")) \
+            if target is not None and getattr(self, "use_surface_material", False) else None
+        if surface is not None:
+            data.materials.append(surface)
+
         obj = bpy.data.objects.new(name, data)
         context.collection.objects.link(obj)
         obj.matrix_world = mat
@@ -2581,6 +2599,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             obj.hide_render = True
             mod = target.modifiers.new("Cut", 'BOOLEAN')
             mod.operation = 'DIFFERENCE'
+            match_materials(mod, obj)
             mod.show_viewport = False  # judge the object as it is, before this cut
             pick_solver(mod, target, context.evaluated_depsgraph_get())
             mod.show_viewport = True
@@ -2629,22 +2648,30 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 if n.dot(direction) > 0:
                     n = -n
                 return self._make_plane(loc, n), self._face_coords(dg, ob, idx, mat), ob.original
+        self.hover_material = ""
         return self._make_plane(Vector((0, 0, 0)), Vector((0, 0, 1))), None, None
 
     def _face_coords(self, dg, ob, idx, mat):
+        """The hit face's corners in world space (and its material in self.hover_material)."""
         key = (ob.name, idx, tuple(tuple(r) for r in mat))
         if getattr(self, "_face_cache", (None,))[0] == key:
+            self.hover_material = self._face_cache[2]
             return self._face_cache[1]
-        coords = None
+        coords, material = None, ""
         ob_eval = ob.evaluated_get(dg)
         try:
             me = ob_eval.to_mesh()
             if 0 <= idx < len(me.polygons):
-                coords = [mat @ me.vertices[v].co for v in me.polygons[idx].vertices]
+                poly = me.polygons[idx]
+                coords = [mat @ me.vertices[v].co for v in poly.vertices]
+                slots = ob_eval.material_slots
+                if poly.material_index < len(slots) and slots[poly.material_index].material is not None:
+                    material = slots[poly.material_index].material.name
             ob_eval.to_mesh_clear()
         except RuntimeError:
             pass
-        self._face_cache = (key, coords)
+        self._face_cache = (key, coords, material)
+        self.hover_material = material
         return coords
 
     @staticmethod
@@ -2998,6 +3025,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.plane = plane
             self.locked_face = self.hover_face
             self.locked_target = self.hover_target.name if self.hover_target else ""
+            self.locked_material = getattr(self, "hover_material", "") if self.hover_target else ""
             xy = self._lock_on_snap(xy)
             self._lock_wrap(context, xy)
         self.q_anchor = xy
@@ -3184,6 +3212,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.plane = plane
             self.locked_face = self.hover_face
             self.locked_target = self.hover_target.name if self.hover_target else ""
+            self.locked_material = getattr(self, "hover_material", "") if self.hover_target else ""
             xy = self._lock_on_snap(xy)
             self._lock_wrap(context, xy)
         if self.pts and _same(self.pts[-1]["co"], xy):
@@ -3245,6 +3274,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.taper = self.cur_taper
         self.has_wrap_anchor = True
         self.target = self.locked_target
+        self.surface_material = getattr(self, "locked_material", "") if self.locked_target else ""
         return self.execute(context)
 
     def modal(self, context, event):
@@ -4559,6 +4589,7 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         layout.prop(s, "on_surface")
         props = tool.operator_properties("view3d.shape_draw")
         layout.prop(props, "attach", text="Attach")
+        layout.prop(props, "use_surface_material", text="", icon='MATERIAL')
         row = layout.row(align=True)
         row.prop(props, "wrap", text="", icon='MOD_SHRINKWRAP')
         sub = row.row(align=True)
