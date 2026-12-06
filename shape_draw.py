@@ -1481,6 +1481,18 @@ def smoothed_normals(uvs, points, radius):
     normals = [n for _p, n in points]
     if radius <= 1e-9 or len(uvs) < 2:
         return normals
+    if np is not None:  # all at once, a block of rows at a time (memory stays small)
+        U = np.asarray(uvs, dtype=float)
+        Nn = np.asarray([tuple(n) for n in normals], dtype=float)
+        out = np.empty_like(Nn)
+        for a in range(0, len(U), 512):
+            d = np.sqrt(((U[a:a + 512, None, :] - U[None, :, :]) ** 2).sum(axis=2))
+            w = np.clip(1.0 - d / radius, 0.0, None) ** 2
+            out[a:a + 512] = w @ Nn
+        ln = np.linalg.norm(out, axis=1)
+        keep = (ln > 1e-9) & ((out * Nn).sum(axis=1) > 0)
+        out = np.where(keep[:, None], out / np.maximum(ln, 1e-12)[:, None], Nn)
+        return [Vector(n) for n in out.tolist()]
     kd = KDTree(len(uvs))
     for i, (u, v) in enumerate(uvs):
         kd.insert((u, v, 0.0), i)
@@ -1576,7 +1588,12 @@ def wrap_mesh(me, matrix, smap, anchor, lift=0.0):
     z0 = min(zs) if zs else 0.0
     bottom = [[key_of[i] for i in f.vertices] for f in me.polygons
               if all(abs(zs[i] - z0) < 1e-9 for i in f.vertices)]
-    points = relax_folds(keys, points, bottom, smap)
+    fold_key = (hash(tuple(keys)), hash(tuple(map(tuple, bottom))))
+    relaxed = smap.cache.get(("relaxed", fold_key))
+    if relaxed is None:  # the base doesn't change when only the height or taper does
+        relaxed = relax_folds(keys, points, bottom, smap)
+        smap.cache[("relaxed", fold_key)] = relaxed
+    points = relaxed
     thick = max((abs(z) * sz for z in zs), default=0.0) + abs(lift)
     normals = smoothed_normals(keys, points, thick * 3.0)
     for v, i in zip(me.vertices, key_of, strict=True):
