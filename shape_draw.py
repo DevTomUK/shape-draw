@@ -2015,10 +2015,25 @@ def _draw_dashed(context, pairs, color, width=1.5, dash=7.0, gap=5.0):
     _draw_lines(coords, color, width)
 
 
+_POINT_SHADER = []  # the name of the point shader this Blender has, once known
+
+
+def _point_shader():
+    """Round points where Blender has a shader for them (4.3 and newer), else the plain one,
+    which draws them square at the point size (Blender 4.2)."""
+    if not _POINT_SHADER:
+        try:
+            gpu.shader.from_builtin('POINT_UNIFORM_COLOR')
+            _POINT_SHADER.append('POINT_UNIFORM_COLOR')
+        except (ValueError, TypeError):
+            _POINT_SHADER.append('UNIFORM_COLOR')
+    return _shader(_POINT_SHADER[0])
+
+
 def _draw_points(coords, color, size=8.0):
     if not coords:
         return
-    sh = _shader('POINT_UNIFORM_COLOR')
+    sh = _point_shader()
     batch = batch_for_shader(sh, 'POINTS', {"pos": coords})
     gpu.state.point_size_set(size)
     sh.bind()
