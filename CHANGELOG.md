@@ -4,6 +4,9 @@
 
 - Blender 4.2: the dots for corners, curve handles and snapping show again, while drawing and
   in Edit Outline (4.2 has no shader for round dots, so they're drawn square there).
+- A high Wrap Detail is far quicker. At 128 a wrapped shape builds in about a second the first
+  time and a third of a second for each change in the redo panel after, and the top setting,
+  256, no longer stalls Blender on every change.
 - Better wrapping on lumpy, organic surfaces (Suzanne, sculpts). A shape now stays on the piece
   of the object it was started on, so it no longer jumps onto an eye in its socket or a
   separate part close by. Its height directions are smoothed over about its thickness, so a

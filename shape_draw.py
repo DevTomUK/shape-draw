@@ -1127,6 +1127,8 @@ class SurfaceWrap:
         self.tree = None
         self.reach = reach or 1.0
         self.verts, self.tris = [], []
+        self._tri_vectors = {}
+        self._unit = (Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
         ob_eval = target.evaluated_get(depsgraph)
         try:
             me = ob_eval.to_mesh()
@@ -1184,11 +1186,21 @@ class SurfaceWrap:
         loc, nor, idx = best[:3]
         return loc, self.normal_at(loc, nor, idx, n)
 
+    def _tri(self, idx):
+        """Triangle idx's corners and corner normals as Vectors, kept (a walk comes back to the
+        same few triangles hundreds of times)."""
+        got = self._tri_vectors.get(idx)
+        if got is None:
+            if len(self._tri_vectors) > 200000:
+                self._tri_vectors.clear()
+            got = (*(Vector(self.verts[i]) for i in self.tris[idx]), *(Vector(n) for n in self.tri_normals[idx]))
+            self._tri_vectors[idx] = got
+        return got
+
     def normal_at(self, loc, nor, idx, ref=None):
         """The surface's smooth (interpolated) normal at loc on triangle idx (on ref's side, if given)."""
-        a, b, c = (Vector(self.verts[i]) for i in self.tris[idx])
-        na, nb, nc = (Vector(n) for n in self.tri_normals[idx])
-        w = geometry.barycentric_transform(loc, a, b, c, Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
+        a, b, c, na, nb, nc = self._tri(idx)
+        w = geometry.barycentric_transform(loc, a, b, c, *self._unit)
         normal = na * w.x + nb * w.y + nc * w.z
         if normal.length < 1e-9:
             normal = nor.copy()
@@ -1363,7 +1375,7 @@ class SurfaceMap:
         key = (round(du, 7), round(dv, 7))
         got = self.cache.get(key)
         if got is None:
-            if len(self.cache) > 20000:
+            if len(self.cache) > 150000:  # Wrap Detail 256 on a big shape is about 50000
                 self.cache.clear()
             if self.method == 'PROJECT':
                 p = self.origin + self.tu * du + self.tv * dv
@@ -1481,14 +1493,41 @@ def smoothed_normals(uvs, points, radius):
     normals = [n for _p, n in points]
     if radius <= 1e-9 or len(uvs) < 2:
         return normals
-    if np is not None:  # all at once, a block of rows at a time (memory stays small)
+    if np is not None:
         U = np.asarray(uvs, dtype=float)
         Nn = np.asarray([tuple(n) for n in normals], dtype=float)
+        # The normals are summed in small cells (a sixth of the radius across), each weighed
+        # at its middle: the same smoothing, without weighing every pair of points (a dense
+        # shape has tens of thousands)
+        step = radius / 6.0
+        cell = np.floor(U / step).astype(np.int64)
+        _keys, inv = np.unique(cell, axis=0, return_inverse=True)
+        inv = inv.reshape(-1)
+        count = np.bincount(inv).astype(float)
+        mid = np.zeros((len(count), 2))
+        np.add.at(mid, inv, U)
+        mid /= count[:, None]
+        summed = np.zeros((len(count), 3))
+        np.add.at(summed, inv, Nn)
         out = np.empty_like(Nn)
-        for a in range(0, len(U), 512):
-            d = np.sqrt(((U[a:a + 512, None, :] - U[None, :, :]) ** 2).sum(axis=2))
-            w = np.clip(1.0 - d / radius, 0.0, None) ** 2
-            out[a:a + 512] = w @ Nn
+        # the points a square tile at a time (at least the radius across, at most about 1500
+        # tiles), each against the cells within reach of its tile
+        span = U.max(axis=0) - U.min(axis=0)
+        size = max(radius, math.sqrt(float(span[0] * span[1]) / 1500.0))
+        tile = np.floor(U / size).astype(np.int64)
+        tiles, tinv = np.unique(tile, axis=0, return_inverse=True)
+        tinv = tinv.reshape(-1)
+        order = np.argsort(tinv, kind='stable')
+        ends = np.searchsorted(tinv[order], np.arange(len(tiles) + 1))
+        for t in range(len(tiles)):
+            lo, hi = tiles[t] * size - radius - step, (tiles[t] + 1) * size + radius + step
+            near = np.all((mid >= lo) & (mid <= hi), axis=1)
+            m, n_sum = mid[near], summed[near]
+            for a in range(ends[t], ends[t + 1], 2048):
+                idx = order[a:min(a + 2048, ends[t + 1])]
+                d = np.sqrt(((U[idx][:, None, :] - m[None, :, :]) ** 2).sum(axis=2))
+                w = np.clip(1.0 - d / radius, 0.0, None) ** 2
+                out[idx] = w @ n_sum
         ln = np.linalg.norm(out, axis=1)
         keep = (ln > 1e-9) & ((out * Nn).sum(axis=1) > 0)
         out = np.where(keep[:, None], out / np.maximum(ln, 1e-12)[:, None], Nn)
