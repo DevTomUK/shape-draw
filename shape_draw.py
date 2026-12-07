@@ -4296,6 +4296,21 @@ class VIEW3D_OT_shape_draw_mode(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class VIEW3D_OT_shape_draw_mirror(bpy.types.Operator):
+    """Mirror outlines as they're drawn: left / right, then up / down, then off again (M)"""
+    bl_idname = "view3d.shape_draw_mirror"
+    bl_label = "Draw Shape: Mirror"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        s = context.scene.shape_draw
+        s.mirror = {'OFF': 'X', 'X': 'Y', 'Y': 'OFF'}[s.mirror]
+        self.report({'INFO'}, "Draw Shape: " + s.bl_rna.properties["mirror"].enum_items[s.mirror].name)
+        for area in context.screen.areas:
+            area.tag_redraw()
+        return {'FINISHED'}
+
+
 # Menu layout: (column title, modes)
 SHAPE_MENU = (
     ("Basic", ('OUTLINE', 'RECT', 'ROUNDED', 'SLOT', 'CIRCLE', 'ELLIPSE', 'SEMICIRCLE', 'TEXT')),
@@ -5006,8 +5021,7 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         ("view3d.shape_draw_mode", {"type": 'R', "value": 'PRESS'}, {"properties": [("mode", 'RECT')]}),
         ("view3d.shape_draw_mode", {"type": 'C', "value": 'PRESS'}, {"properties": [("mode", 'CIRCLE')]}),
         ("wm.call_menu", {"type": 'Q', "value": 'PRESS'}, {"properties": [("name", "VIEW3D_MT_shape_draw_shapes")]}),
-        ("wm.context_cycle_enum", {"type": 'M', "value": 'PRESS'},
-         {"properties": [("data_path", "scene.shape_draw.mirror"), ("wrap", True)]}),
+        ("view3d.shape_draw_mirror", {"type": 'M', "value": 'PRESS'}, None),
         # The grid / face highlight / snap dot before the first click (passes the event on)
         ("view3d.shape_draw_hover", {"type": 'MOUSEMOVE', "value": 'ANY', "any": True}, None),
     )
@@ -5061,7 +5075,8 @@ def menu_edit(self, context):
 
 
 _classes = (ShapeDrawSettings, ShapeDrawPoint, ShapeDrawRing, VIEW3D_OT_shape_draw, VIEW3D_OT_shape_draw_edit,
-            VIEW3D_OT_shape_draw_mode, VIEW3D_OT_shape_draw_hover, VIEW3D_MT_shape_draw_shapes)
+            VIEW3D_OT_shape_draw_mode, VIEW3D_OT_shape_draw_mirror, VIEW3D_OT_shape_draw_hover,
+            VIEW3D_MT_shape_draw_shapes)
 
 
 def register():
