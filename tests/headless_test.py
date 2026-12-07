@@ -730,4 +730,86 @@ walls = faces_where(cube, lambda p: 0.5 < p.center.z < 0.99 and abs(p.normal.z) 
 print("CUT_MATERIALS", sorted(set(floor)), sorted(set(walls)), cube.modifiers[-1].solver)
 assert floor and set(floor) == {"Top"} and walls and set(walls) == {"Top"}
 
+# 0.4: mirror while drawing
+assert sd.mirror_xy((3, 1), 'X', (1, 5)) == (-1, 1) and sd.mirror_xy((3, 1), 'Y', (1, 5)) == (3, 9)
+right = sd.rect_points((1, -1), (2, 1))
+assert sd.mirror_side(right, 'X', (0, 0)) == 1 and sd.mirror_side(right, 'X', (3, 0)) == -1
+assert sd.mirror_side(right, 'X', (1.5, 0)) == 0 and sd.mirror_side(right, 'X', (1, 0)) == 0  # across / touching
+assert sd.mirror_side(right, 'Y', (0, -2)) == 1 and sd.mirror_side(right, 'Y', (0, 0)) == 0
+# a bulge that pokes over the line counts as crossing it
+bulge = [dict(cp((0.2, 0)), smooth=True, h_out=(-1.5, -0.2)),
+         dict(cp((1, 0)), smooth=True, h_in=(1, -0.5), h_out=(1, 0.5)), cp((0.2, 1))]
+assert sd.mirror_side(bulge, 'X', (0, 0)) == 0
+# the twin: run backwards, so it winds the same way round once flipped
+twin = sd.mirror_points(right, 'X', (0, 0))
+assert sorted(q["co"] for q in twin) == sorted((-x, y) for x, y in (q["co"] for q in right))
+assert sd.signed_area([q["co"] for q in twin]) * sd.signed_area([q["co"] for q in right]) > 0
+# half a house, drawn from the line and back onto it: the points on the line aren't doubled
+house = sd.mirror_outline([cp((0, 0)), cp((1, 0)), cp((1, 1)), cp((0, 2))], 'X', (0, 0))
+print("MIRROR_HOUSE", [q["co"] for q in house])
+assert [q["co"] for q in house] == [(0, 0), (1, 0), (1, 1), (0, 2), (-1, 1), (-1, 0)]
+res, ob = run(house, 0.5)
+assert manifold(ob) and abs(volume(ob)[0] - 1.5) < 1e-6
+# closed on its first point instead: the last edge crosses the line
+cup = sd.mirror_outline([cp((0, 0)), cp((1, 0)), cp((1, 1))], 'X', (0, 0))
+assert [q["co"] for q in cup] == [(0, 0), (1, 0), (1, 1), (-1, 1), (-1, 0)]
+# up / down
+diamond = sd.mirror_outline([cp((0, 1)), cp((1, 2)), cp((2, 1))], 'Y', (0, 1))
+assert [q["co"] for q in diamond] == [(0, 1), (1, 2), (2, 1), (1, 0)]
+# half a circle, curving through the line both ends: as round as the whole one
+k = 0.5523
+half_circle = [dict(cp((0, 1)), smooth=True, h_in=(-k, 1), h_out=(k, 1.02)),  # a little off level
+               dict(cp((1, 0)), smooth=True, h_in=(1, k), h_out=(1, -k)),
+               dict(cp((0, -1)), smooth=True, h_in=(k, -1), h_out=(-k, -1))]
+whole = sd.mirror_outline(half_circle, 'X', (0, 0))
+assert len(whole) == 4 and all(q["smooth"] for q in whole)
+assert whole[0]["h_out"] == (k, 1) and whole[0]["h_in"] == (-k, 1)  # levelled for a smooth join
+res, ob = run(whole, 0.5)
+v_half = volume(ob)[0]
+res, ob = run(sd.circle_points((0, 0), 1.0), 0.5)
+print("MIRROR_CIRCLE", round(v_half, 4), round(volume(ob)[0], 4))
+assert abs(v_half - volume(ob)[0]) < 0.01
+# a handle drawn along the line leaves a corner there
+pointed = sd.mirror_outline([dict(cp((0, 1)), smooth=True, h_in=(0, 0.5), h_out=(0.1, 1.5)), cp((1, 0)),
+                             cp((0, -1))], 'X', (0, 0))
+assert not pointed[0]["smooth"] and pointed[0]["h_in"] == (-0.1, 1.5)
+# eye holes: a hole drawn on one side gets its twin
+res, ob = run(sd.rect_points((-3, -3), (3, 3)), 1.0, rings=[right, twin])
+print("MIRROR_EYES", volume(ob))
+assert volume(ob) == (32.0, True)
+
+# 0.4: outlines that cross or touch still make a closed mesh (even-odd, like the preview)
+plate = sd.rect_points((-0.75, -1), (0.75, 1))   # 1.5 x 2
+plain = sd.orient_rings([sd.sample_outline(plate, 12), sd.sample_outline(sd.circle_points((0, 0), 0.3), 12)])
+assert sd.resolve_rings(plain) is plain  # nothing meets: left as it is
+def shape_area(ring):
+    return abs(sd.signed_area([s[0] for s in sd.sample_outline(ring, 12)]))
+for name, rings, want in [
+        ("hole touching the edge", [sd.circle_points((0.5, 0), 0.25)], 3 - shape_area(sd.circle_points((0.5, 0), 0.25))),
+        ("hole along the edge", [sd.rect_points((0.25, -0.25), (0.75, 0.25))], 2.75),
+        ("hole over the edge", [sd.rect_points((0.25, -0.25), (1.25, 0.25))], 3.0),  # notch, and a piece outside
+        ("hole right across", [sd.rect_points((-1, -0.25), (1, 0.25))], 2.5),
+        ("pieces touching corners", [sd.rect_points((0.75, 1), (1.75, 2))], 4.0)]:
+    res, ob = run(plate, 1.0, rings=rings)
+    print("MEET", name, volume(ob))
+    assert volume(ob)[1] and abs(volume(ob)[0] - want) < 2e-3, name
+res, ob = run([cp((0, 0)), cp((1, 1)), cp((1, 0)), cp((0, 1))], 1.0)  # a bow tie: crosses itself
+assert volume(ob) == (0.5, True)
+# close pieces with a base fillet: their wider feet overlap, and the bottom stays closed
+for rings in ([sd.rect_points((0.85, -1), (1.5, 1))], [sd.rect_points((0.25, -0.25), (1.25, 0.25))]):
+    res, ob = run(plate, 1.0, rings=rings, fillet=0.1)
+    assert volume(ob)[1], rings
+# wrapped onto a ball, and cut into a block
+bpy.ops.mesh.primitive_uv_sphere_add(radius=2.0, segments=64, ring_count=32, location=(30, 0, 0))
+ball4 = bpy.context.active_object
+res, ob = run(sd.circle_points((0, 0), 1.0), 0.3, rings=[sd.circle_points((0.8, 0), 0.4)], target=ball4.name,
+              origin=(30, 0, 2.0))
+assert manifold(ob) and volume(ob)[1]
+cube = fresh_cube()
+before = volume(cube)[0]
+run(sd.rect_points((-0.25, -0.25), (0.25, 0.25)), 0.5, attach='CUT', target=cube.name, origin=(0, 0, 1),
+    rings=[sd.rect_points((0, -0.1), (0.5, 0.1))])
+print("CUT_NOTCH", round(before - volume(cube)[0], 4))
+assert abs((before - volume(cube)[0]) - 0.5 * (0.25 - 0.05 + 0.05)) < 1e-3
+
 print("ALL_OK")

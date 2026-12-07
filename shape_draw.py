@@ -293,6 +293,71 @@ def outline_ok(points):
     return len(points) >= 3 or (len(points) == 2 and any(q["smooth"] for q in points))
 
 
+# Mirror while drawing: the line runs through the first click, 'X' flips left / right and
+# 'Y' up / down (like Blender's Mirror modifier)
+
+def mirror_xy(p, axis, at):
+    return (2 * at[0] - p[0], p[1]) if axis == 'X' else (p[0], 2 * at[1] - p[1])
+
+
+def on_mirror(p, axis, at, eps=1e-6):
+    return abs(p[0] - at[0]) < eps if axis == 'X' else abs(p[1] - at[1]) < eps
+
+
+def mirror_side(points, axis, at, eps=1e-6):
+    """+1 / -1 when the whole outline (curves too) lies on one side of the line, else 0."""
+    k = 0 if axis == 'X' else 1
+    vals = [s[0][k] - at[k] for s in sample_outline(points, 12)]
+    if vals and all(v > eps for v in vals):
+        return 1
+    if vals and all(v < -eps for v in vals):
+        return -1
+    return 0
+
+
+def mirror_points(points, axis, at):
+    """The outline's mirror image as an outline of its own (run backwards, so the handles swap)."""
+    return [{"co": mirror_xy(q["co"], axis, at), "h_in": mirror_xy(q["h_out"], axis, at),
+             "h_out": mirror_xy(q["h_in"], axis, at), "smooth": q["smooth"]} for q in reversed(points)]
+
+
+def _settle_on_line(q, key, axis, at):
+    """A point on the mirror line whose `key` handle was drawn: the other one mirrors it. A
+    curve handle nearly straight across the line is made exactly so, for a smooth curve
+    through it; one running along the line leaves a corner."""
+    q = dict(q)
+    co, h = q["co"], q[key]
+    dx, dy = h[0] - co[0], h[1] - co[1]
+    across, along = (dx, dy) if axis == 'X' else (dy, dx)
+    if q["smooth"] and abs(along) < abs(across):
+        h = (co[0] + across, co[1]) if axis == 'X' else (co[0], co[1] + across)
+        q[key] = h
+    else:
+        q["smooth"] = False
+    q["h_in" if key == "h_out" else "h_out"] = mirror_xy(h, axis, at)
+    return q
+
+
+def mirror_outline(half, axis, at):
+    """The whole outline from the half drawn off the mirror line: the half, then its mirror
+    image back to the start. Points on the line are shared, not doubled."""
+    if not half:
+        return []
+    pts = [dict(q) for q in half]
+    first_on = on_mirror(pts[0]["co"], axis, at)
+    last_on = len(pts) > 1 and on_mirror(pts[-1]["co"], axis, at)
+    if last_on:
+        pts[-1] = _settle_on_line(pts[-1], "h_in", axis, at)
+    if first_on:
+        pts[0] = _settle_on_line(pts[0], "h_out", axis, at)
+    back = mirror_points(pts, axis, at)
+    if last_on:
+        back = back[1:]
+    if first_on:
+        back = back[:-1]
+    return pts + back
+
+
 def segment_midpoint(a, b):
     if segment_is_straight(a, b):
         return ((a["co"][0] + b["co"][0]) * 0.5, (a["co"][1] + b["co"][1]) * 0.5)
@@ -665,6 +730,15 @@ class ShapeDrawSettings(bpy.types.PropertyGroup):
         name="Grid Step", description="Snap points and height to this step (hold Ctrl to draw freely)",
         default=0.25, min=0.0, soft_max=10.0, subtype='DISTANCE', unit='LENGTH')
     use_snap: BoolProperty(name="Snap", description="Snap to the grid step", default=True)
+    mirror: EnumProperty(
+        name="Mirror", default='OFF',
+        description="Draw half an outline and get the other half mirrored, across a line through the first "
+                    "click (M while drawing)",
+        items=(('OFF', "No Mirror", "Draw outlines as they are"),
+               ('X', "Mirror Left / Right", "The line runs up through the first click: draw the right or left "
+                                            "half, from the line and back to it"),
+               ('Y', "Mirror Up / Down", "The line runs across through the first click: draw the top or bottom "
+                                         "half, from the line and back to it")))
     axis_lock: BoolProperty(
         name="Lock to Axis",
         description="Straighten an edge onto the grid's X or Y axis when it's nearly lined up, "
@@ -903,6 +977,21 @@ def _bbox(poly):
     return min(xs), max(xs), min(ys), max(ys)
 
 
+def _piece_groups(polys):
+    """Wound rings (pieces counter-clockwise, holes clockwise) grouped as each piece with
+    the holes in it, so each can be capped on its own."""
+    areas = [signed_area(p) for p in polys]
+    pieces = [i for i, a in enumerate(areas) if a > 0]
+    groups = {i: [i] for i in pieces}
+    for i, a in enumerate(areas):
+        if a > 0:
+            continue
+        around = [j for j in pieces if point_in_poly(polys[i][0], polys[j])]
+        if around:
+            groups[min(around, key=lambda j: areas[j])].append(i)
+    return list(groups.values())
+
+
 def _cap(bm, rings, coords, z, spacing, top):
     """A cap over the rings at one level (BMVerts in `rings`, positions in `coords`): one
     face for a single plain ring, else triangles (with inner points when `spacing` is set)
@@ -929,10 +1018,18 @@ def _cap(bm, rings, coords, z, spacing, top):
         out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], edges, loops, 1, 1e-9)
     except Exception:
         out = None
-    if out is None or len(out[0]) != len(pts):  # it had to add points
+    added = out is None or len(out[0]) != len(pts)  # it had to add points: outlines cross
+    meet = not added and len(rings) > 1 and (any(len(e) > 1 for e in out[4])
+                                             or sum(1 for e in out[4] if e) != len(edges))
+    if added or meet:
         if len(rings) == 1:
             return [bm.faces.new(rings[0] if top else rings[0][::-1])]
-        return []
+        groups = _piece_groups(coords)  # pieces close together, their filleted feet overlapping
+        if len(groups) > 1:
+            return [f for g in groups
+                    for f in _cap(bm, [rings[i] for i in g], [coords[i] for i in g], z, spacing, top)]
+        if added:
+            return []
     remap = [ids[0] if ids else -1 for ids in out[3]]
     verts += [bm.verts.new((x, y, z)) for x, y in inner]
     tiny = (spacing if spacing > 0 else 1e-3) ** 2 * 1e-6
@@ -983,7 +1080,7 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
     The mesh gets a UV map in real-world scale: caps laid out flat as drawn (so a
     wrapped shape's texture isn't stretched), walls unrolled into strips beside them.
     """
-    rings_s = orient_rings([list(samples)] + [list(h) for h in holes])
+    rings_s = resolve_rings(orient_rings([list(samples)] + [list(h) for h in holes]))
     rings_s = [resample_ring(r, spacing) for r in rings_s]
     polys = [[s[0] for s in r] for r in rings_s]
     single = len(rings_s) == 1
@@ -1634,9 +1731,10 @@ def ring_crossings(poly, closed=True):
     return out
 
 
-def rings_crossings(polys):
+def rings_crossings(polys, own_only=False):
     """(ring, edge) of every edge of some closed 2D rings that crosses another edge, in its
-    own ring or another. A sweep along x, so only edges side by side get compared."""
+    own ring or another (only its own with `own_only`). A sweep along x, so only edges side
+    by side get compared."""
     segs = []
     for r, poly in enumerate(polys):
         n = len(poly)
@@ -1655,10 +1753,125 @@ def rings_crossings(polys):
                 d = abs(t[5] - s[5])
                 if d <= 1 or d == s[6] - 1:  # neighbours share a point
                     continue
+            elif own_only:
+                continue
             if segments_cross(t[7], t[8], s[7], s[8]):
                 out.update(((t[4], t[5]), (s[4], s[5])))
         active.append(s)
     return out
+
+
+def _edge_key(a, b):
+    return (a, b) if a < b else (b, a)
+
+
+def resolve_rings(rings, eps=1e-9):
+    """Rings of samples [(xy, is_control, smooth)] that cross or touch (a hole drawn over the
+    edge, pieces that overlap, an outline that crosses itself) traced again as the outlines
+    of the solid they make between them, so the walls still meet the caps. Even-odd, like
+    the caps and the preview: where a hole hangs over the edge, the part inside is cut out
+    and the part outside is solid. Where outlines only touch at a point, each side is
+    pulled back a hair there so the mesh stays closed. Rings that don't meet come back as
+    they are."""
+    flat = [s for r in rings for s in r]
+    pts = [s[0] for s in flat]
+    edges, edge_ring, at = [], [], 0
+    for i, r in enumerate(rings):
+        edges += [(at + k, at + (k + 1) % len(r)) for k in range(len(r))]
+        edge_ring += [i] * len(r)
+        at += len(r)
+    try:  # every triangle between the points, the outlines' edges among them
+        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], edges, [], 0, eps)
+    except Exception:
+        return rings
+    o_verts, o_edges, o_faces, o_vorig, o_eorig = out[:5]
+    if (len(o_verts) == len(pts) and all(len(e) <= 1 for e in o_eorig)
+            and sum(1 for e in o_eorig if e) == len(edges)):
+        return rings  # nothing crosses, touches or overlaps
+    co = [(v[0], v[1]) for v in o_verts]
+    flip = {_edge_key(a, b) for (a, b), orig in zip(o_edges, o_eorig, strict=True) if len(orig) % 2}
+    from_ring = {_edge_key(a, b): edge_ring[orig[0]] for (a, b), orig in zip(o_edges, o_eorig, strict=True) if orig}
+    by_edge = {}
+    for f, tri in enumerate(o_faces):
+        for k in range(len(tri)):
+            by_edge.setdefault(_edge_key(tri[k], tri[(k + 1) % len(tri)]), []).append(f)
+    # solid or open, triangle by triangle: outside is open, and every outline edge crossed
+    # swaps it over
+    solid = [None] * len(o_faces)
+    todo = []
+    for e, fs in by_edge.items():
+        if len(fs) == 1 and solid[fs[0]] is None:
+            solid[fs[0]] = e in flip
+            todo.append(fs[0])
+    while todo:
+        f = todo.pop()
+        tri = o_faces[f]
+        for k in range(len(tri)):
+            e = _edge_key(tri[k], tri[(k + 1) % len(tri)])
+            for g in by_edge[e]:
+                if solid[g] is None:
+                    solid[g] = solid[f] != (e in flip)
+                    todo.append(g)
+    # the solid's border, each edge run with the solid on its left
+    nxt = {}
+    for f, tri in enumerate(o_faces):
+        if not solid[f] or len(tri) != 3:
+            continue
+        a, b, c = tri
+        (ax, ay), (bx, by), (cx, cy) = co[a], co[b], co[c]
+        if (bx - ax) * (cy - ay) - (cx - ax) * (by - ay) < 0:
+            b, c = c, b
+        for u, w in ((a, b), (b, c), (c, a)):
+            if not any(solid[g] for g in by_edge[_edge_key(u, w)] if g != f):
+                nxt.setdefault(u, []).append(w)
+
+    def heading(u, w):
+        return math.atan2(co[w][1] - co[u][1], co[w][0] - co[u][0])
+
+    def turn(u, v, w):
+        """How far round (clockwise) from looking back along u-v to looking along v-w: the
+        open wedge on the solid side at v."""
+        return (heading(v, u) - heading(v, w)) % math.tau or math.tau
+
+    loops, used = [], set()
+    for u0, ws in nxt.items():
+        for w0 in ws:
+            if (u0, w0) in used:
+                continue
+            loop, u, w = [], u0, w0
+            while (u, w) not in used:
+                used.add((u, w))
+                loop.append((u, w))
+                options = [x for x in nxt.get(w, ()) if (w, x) not in used or (w, x) == (u0, w0)]
+                if not options:
+                    break
+                u, w = w, min(options, key=lambda x, u=u, w=w: turn(u, w, x))
+            if len(loop) >= 3:
+                loops.append(loop)
+    if not loops:
+        return rings
+    seen = {}
+    for loop in loops:
+        for _u, w in loop:
+            seen[w] = seen.get(w, 0) + 1
+    size = max(max(p[0] for p in pts) - min(p[0] for p in pts), max(p[1] for p in pts) - min(p[1] for p in pts))
+    result = []
+    for loop in loops:
+        ring = []
+        for k, (u, v) in enumerate(loop):
+            w = loop[(k + 1) % len(loop)][1]
+            xy = co[v]
+            if seen[v] > 1:  # where outlines touch: a hair into the solid, along the middle of its wedge
+                reach = min(1e-5 * size, 0.25 * math.dist(co[u], xy), 0.25 * math.dist(xy, co[w]))
+                mid = heading(v, u) - turn(u, v, w) * 0.5
+                xy = (xy[0] + math.cos(mid) * reach, xy[1] + math.sin(mid) * reach)
+            orig = o_vorig[v]
+            if len(orig) == 1 and from_ring.get(_edge_key(u, v)) == from_ring.get(_edge_key(v, w)):
+                ring.append((xy, flat[orig[0]][1], flat[orig[0]][2]))
+            else:  # where outlines cross or meet: a corner
+                ring.append((xy, True, False))
+        result.append(ring)
+    return result
 
 
 def smoothed_normals(uvs, points, radius):
@@ -2198,7 +2411,8 @@ COL_POINT = (1.0, 1.0, 1.0, 1.0)
 COL_FIRST = (0.35, 1.0, 0.45, 1.0)
 COL_HANDLE = (0.55, 0.8, 1.0, 1.0)
 COL_ARROW = (1.0, 1.0, 1.0, 0.9)
-COL_CROSS = (1.0, 0.15, 0.15, 1.0)    # edges that cross: the mesh would overlap itself
+COL_CROSS = (1.0, 0.15, 0.15, 1.0)    # an outline crossing itself, or walls folding over
+COL_MIRROR = (0.55, 0.85, 1.0, 0.8)   # the mirror line
 
 
 def _shader(name):
@@ -2307,13 +2521,13 @@ CLOSE_PX = 14.0
 DRAG_PX = 6.0
 
 DRAW_HINT = ("Click: corner   Drag: curve   Type: edge length   Click first point / Enter: close   "
-             "Shift: 15°   Ctrl: no snap   Backspace: undo point   Q: shapes   Esc: cancel")
+             "Shift: 15°   Ctrl: no snap   Backspace: undo point   M: mirror   Q: shapes   Esc: cancel")
 BOX_HINT = ("Click or drag: corner to corner   Shift: square   Ctrl: no snap   "
-            "Backspace: start again   Q: shapes   Esc: cancel")
+            "Backspace: start again   M: mirror   Q: shapes   Esc: cancel")
 RADIAL_HINT = ("Click: centre, then click or drag: size   Type: exact radius   Shift: upright   Ctrl: no snap   "
-               "Backspace: start again   Q: shapes   Esc: cancel")
+               "Backspace: start again   M: mirror   Q: shapes   Esc: cancel")
 ARROW_HINT = ("Click: tail, then click or drag: tip   Type: exact length   Shift: 15°   Ctrl: no snap   "
-              "Backspace: start again   Q: shapes   Esc: cancel")
+              "Backspace: start again   M: mirror   Q: shapes   Esc: cancel")
 _FAMILY_HINT = {'OUTLINE': DRAW_HINT, 'BOX': BOX_HINT, 'RADIAL': RADIAL_HINT, 'ARROW': ARROW_HINT}
 
 
@@ -2808,6 +3022,18 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 if smap.ok:
                     self.wrapper, self.smap = w, smap
 
+    def _resolved(self, bases):
+        """resolve_rings on the preview's outlines, worked out again only when they change
+        (the same list back when they don't cross or touch)."""
+        key = tuple(tuple(b) for b in bases)
+        got = getattr(self, "_resolve_cache", None)
+        if got is None or got[0] != key:
+            plain = sum(len(b) for b in bases) > 4000 or any(len(b) < 3 for b in bases)
+            fixed = bases if plain else resolve_rings(bases)
+            got = (key, None if fixed is bases else fixed)
+            self._resolve_cache = got
+        return bases if got[1] is None else got[1]
+
     def _lock_on_snap(self, xy):
         """A first click snapped to the object's geometry: start the plane right there."""
         sw = getattr(self, "snap_world", None)
@@ -2817,11 +3043,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         return xy
 
     def _crossings(self, rings):
-        """rings_crossings, worked out again only when an outline has changed."""
+        """Edges where an outline crosses itself (one crossing another is fine: a hole over the
+        edge cuts a notch), worked out again only when an outline has changed."""
         key = tuple(tuple(r) for r in rings)
         got = getattr(self, "_cross_cache", None)
         if got is None or got[0] != key:
-            got = (key, rings_crossings(rings) if sum(len(r) for r in rings) <= 2000 else set())
+            got = (key, rings_crossings(rings, own_only=True) if sum(len(r) for r in rings) <= 2000 else set())
             self._cross_cache = got
         return got[1]
 
@@ -2858,6 +3085,13 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             xy = snap_angle(self.pts[-1]["co"], xy)
         elif self.pts and self._settings(context).axis_lock:
             xy, self.axis = lock_to_axis(self.pts[-1]["co"], xy)
+        m = self._mirror_now(context) if hasattr(self, "mirror_at") else None
+        self.on_axis = False
+        if m is not None:  # close to the mirror line: onto it
+            on = (m[1][0], xy[1]) if m[0] == 'X' else (xy[0], m[1][1])
+            a, b = self._to_px(context, self._pos(xy, 0.0, plane)), self._to_px(context, self._pos(on, 0.0, plane))
+            if a is not None and b is not None and (a - b).length < CLOSE_PX:
+                xy, self.on_axis = on, True
         return xy, plane
 
     def _typed_point(self, context, event):
@@ -2920,6 +3154,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.wrapper = self.smap = None
             self.locked_face = None
             self.locked_target = ""
+            self.mirror_at = None
         self.q_anchor = None
         self.q_end = None
         self.q_tip = None
@@ -3028,6 +3263,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.locked_material = getattr(self, "hover_material", "") if self.hover_target else ""
             xy = self._lock_on_snap(xy)
             self._lock_wrap(context, xy)
+            self.mirror_at = None  # through the shape's middle, once it has a size
         self.q_anchor = xy
         self.q_end = xy
         self.hover = None
@@ -3114,6 +3350,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return {'CANCELLED'}
         self.pts = []
         self.rings_done = []  # outlines already closed, when adding holes / pieces (H)
+        self.mirror_at = None     # where the mirror line runs through (the first click)
+        self.mirror_half = None   # the half drawn, while extruding the whole mirrored outline
+        self.mirror_added = 0     # mirrored copies added for the outline being extruded
+        self.on_axis = False
         self.plane = None
         self.wrapper = self.smap = None
         self.wrap_anchor = (0.0, 0.0)
@@ -3162,6 +3402,32 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         context.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
+    def _mirror_now(self, context):
+        """(axis, point on the line) while mirroring, else None."""
+        axis = self._settings(context).mirror
+        at = getattr(self, "mirror_at", None)
+        return (axis, at) if axis != 'OFF' and at is not None else None
+
+    def _half(self, context, pts):
+        """Mirroring, and this outline starts on the line: it's half an outline."""
+        m = self._mirror_now(context)
+        return m if m is not None and self.mode == 'OUTLINE' and pts and on_mirror(pts[0]["co"], *m) else None
+
+    def _first_centre(self):
+        """The middle of the first outline: the mirror line runs through it for a quick shape,
+        or when Mirror is turned on after the first outline is done."""
+        first = self.rings_done[0] if self.rings_done else self.pts
+        return bounds_center([s[0] for s in sample_outline(first, 12)]) if first else None
+
+    def _cycle_mirror(self, context):
+        s = self._settings(context)
+        s.mirror = {'OFF': 'X', 'X': 'Y', 'Y': 'OFF'}[s.mirror]
+        if s.mirror != 'OFF' and self.mirror_at is None:
+            if self.rings_done:
+                self.mirror_at = self._first_centre()
+            elif self.pts and self.mode == 'OUTLINE':
+                self.mirror_at = tuple(self.pts[0]["co"])
+
     def _draw_hint(self):
         hint = MODE_HINTS[self.mode]
         if getattr(self, "rings_done", None):
@@ -3173,6 +3439,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         makes a hole (inside a hole, a piece again); beside it, another piece."""
         self.rings_done.append(self.pts)
         self.pts = []
+        self.mirror_half, self.mirror_added = None, 0
         self.stage = 'DRAW'
         self.typed = ""
         self.len_typed = ""
@@ -3186,7 +3453,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         """Leave the outline being added (if any) and go back to extruding the others."""
         self.pts = self.rings_done.pop()
         self.q_anchor = self.q_end = self.q_tip = None
-        self._start_extrude(context, event)
+        self._start_extrude(context, event, mirror=False)  # mirrored already
 
     def _cleanup(self, context):
         _RUNNING[0] = False
@@ -3215,12 +3482,18 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.locked_material = getattr(self, "hover_material", "") if self.hover_target else ""
             xy = self._lock_on_snap(xy)
             self._lock_wrap(context, xy)
+            self.mirror_at = tuple(xy) if self._settings(context).mirror != 'OFF' else None
         if self.pts and _same(self.pts[-1]["co"], xy):
             # Clicking the last point again: allow dragging out its handles.
             self.lmb_down = True
             self.press_px = Vector(mouse)
             return
         self.pts.append({"co": xy, "h_in": xy, "h_out": xy, "smooth": False})
+        m = self._half(context, self.pts)
+        if m is not None and len(self.pts) > 1 and on_mirror(xy, *m) and \
+                any(not on_mirror(q["co"], *m) for q in self.pts):
+            self._start_extrude(context, event)  # back on the mirror line: the half is done
+            return
         self.lmb_down = True
         self.press_px = Vector(mouse)
 
@@ -3237,11 +3510,22 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         p["h_in"] = (2 * co[0] - xy[0], 2 * co[1] - xy[1])
         p["smooth"] = not _same(xy, co)
 
-    def _start_extrude(self, context, event):
+    def _start_extrude(self, context, event, mirror=True):
         self.len_typed = ""
         context.area.header_text_set(None)
         self.stage = 'EXTRUDE'
         self.lmb_down = False
+        self.mirror_half, self.mirror_added = None, 0
+        if mirror and self.mirror_at is None and self._settings(context).mirror != 'OFF':
+            self.mirror_at = self._first_centre()
+        m = self._mirror_now(context) if mirror else None
+        if m is not None and self.pts:
+            if self._half(context, self.pts) is not None:
+                self.mirror_half = self.pts
+                self.pts = mirror_outline(self.pts, *m)
+            elif mirror_side(self.pts, *m):
+                self.rings_done.append(mirror_points(self.pts, *m))
+                self.mirror_added = 1
         samples = [s for ring in [*self.rings_done, self.pts] for s in sample_outline(ring, 12)]
         self.anchor_xy = bounds_center([s[0] for s in samples])
         self.ex_base, self.ex_normal = self._to_world(self.anchor_xy), self.plane[1]
@@ -3319,6 +3603,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self._cleanup(context)
             return {'CANCELLED'}
 
+        if self.stage == 'DRAW' and v == 'PRESS' and t == 'M' and not typing_len and not self.lmb_down:
+            self._cycle_mirror(context)
+            return {'RUNNING_MODAL'}
         if self.stage == 'DRAW' and v == 'PRESS' and t in MODE_KEYS and not typing_len and not self.lmb_down:
             self._set_mode(context, MODE_KEYS[t])
             if self.mode == 'OUTLINE':
@@ -3360,6 +3647,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                         self.wrapper = self.smap = None
                         self.locked_face = None
                         self.locked_target = ""
+                        self.mirror_at = None
                 elif self.rings_done:  # back into the last outline closed
                     self.pts = self.rings_done.pop()
                     context.workspace.status_text_set(self._draw_hint())
@@ -3379,6 +3667,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         elif t == 'RIGHTMOUSE' and v == 'PRESS':
             self.stage = 'DRAW'
             self.typed = ""
+            if self.mirror_half is not None:  # back to the half that was drawn
+                self.pts = self.mirror_half
+            for _ in range(self.mirror_added):
+                self.rings_done.pop()
+            self.mirror_half, self.mirror_added = None, 0
             context.area.header_text_set(None)
             context.workspace.status_text_set(self._draw_hint())
         elif v == 'PRESS' and t == 'H':
@@ -3407,7 +3700,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             if abs(self.cur_taper - 1.0) > 1e-6:
                 extra += f"   Taper: {round(self.cur_taper * 100)}%"
             if getattr(self, "crossing", False):
-                extra += "   Red: edges cross, the mesh will overlap itself"
+                extra += "   Red: edges cross or fold over"
             context.area.header_text_set(f"Height: {shown}{extra}")
         return {'RUNNING_MODAL'}
 
@@ -3573,8 +3866,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         to_w = lambda xy: self._pos(xy, 0.0, plane)  # noqa: E731
         self.crossing = False
         done = [r for r in getattr(self, "rings_done", ()) if len(r) >= 2]  # closed already (H)
-        closed = len(pts) >= 2 and (self.stage == 'EXTRUDE' or len(pts) >= 3)
-        outlines = done + ([pts] if closed else [])
+        half = self._half(context, pts) if self.stage == 'DRAW' else None
+        whole = mirror_outline(pts, *half) if half is not None else pts
+        closed = len(whole) >= 2 and (self.stage == 'EXTRUDE' or len(whole) >= 3)
+        outlines = done + ([whole] if closed else [])
         bases = [sample_outline(r, 16, closed=True) for r in outlines]
         wrapped = [self._wrap_samples(b) for b in bases]
         rings_w = [[to_w(s[0]) for s in sm] for sm in wrapped]
@@ -3582,13 +3877,17 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if outlines:
             # translucent fill, holes left open. Only the drawn shape is filled; while extruding,
             # the rest is lines, so the shape stays readable instead of stacking up into a block.
+            # Outlines that cross or touch are filled as the mesh will be built.
+            fill = self._resolved(bases)
+            fill_s = wrapped if fill is bases else [self._wrap_samples(r) for r in fill]
+            fill_w = rings_w if fill is bases else [[to_w(s[0]) for s in sm] for sm in fill_s]
             try:
-                tris = geometry.tessellate_polygon([[Vector((s[0][0], s[0][1], 0)) for s in sm] for sm in wrapped])
+                tris = geometry.tessellate_polygon([[Vector((s[0][0], s[0][1], 0)) for s in sm] for sm in fill_s])
             except Exception:
                 tris = []
-            _draw_tris([w for rw in rings_w for w in rw], list(tris), COL_FILL)
-            # edges that cross each other (or another outline): the mesh would overlap itself.
-            # Checked on the plain outlines (the extra wrap points can't add a crossing)
+            _draw_tris([w for rw in fill_w for w in rw], list(tris), COL_FILL)
+            # an outline that crosses itself: probably not what was meant. Checked on the plain
+            # outlines (the extra wrap points can't add a crossing)
             bad = self._crossings([[q[0] for q in b] for b in bases])
             if bad:
                 self.crossing = True
@@ -3635,6 +3934,14 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             ring = rings_w[-1] if closed else []
             open_samples = self._wrap_samples(sample_outline(pts, 16, closed=False), closed=False)
             open_line = [to_w(s[0]) for s in open_samples] + [to_w(pts[-1]["co"])]
+            m = self._mirror_now(context)
+            if half is not None:  # the mirrored half, softer
+                back = self._wrap_samples(sample_outline(mirror_points(pts, *half), 16, closed=False), closed=False)
+                _draw_lines([to_w(s[0]) for s in back] + [to_w(pts[0]["co"])], COL_LINE_SOFT, 1.5, 'LINE_STRIP')
+            elif m is not None and mirror_side(pts, *m):  # its mirrored twin
+                twin = mirror_points(pts, *m)
+                tw = [to_w(s[0]) for s in self._wrap_samples(sample_outline(twin, 16, closed=closed), closed=closed)]
+                _draw_lines(tw + tw[:1] if closed else tw, COL_LINE_SOFT, 1.5, 'LINE_STRIP')
             if self.mode != 'OUTLINE':  # quick shapes are always closed
                 loop = []
                 for i in range(len(ring)):
@@ -3642,11 +3949,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 _draw_lines(loop, COL_LINE, 2.5)
             else:
                 _draw_lines(open_line, COL_LINE, 2.5, 'LINE_STRIP')
-                if len(pts) >= 3:  # closing edge, faint (over the surface too when wrapping)
+                if len(pts) >= 3 and half is None:  # closing edge, faint (over the surface too when wrapping)
                     tail = self._wrap_samples(sample_outline([pts[-1], pts[0]], 16, closed=False) +
                                               [((tuple(pts[0]["co"])), True, False)], closed=False)
                     _draw_lines([to_w(s[0]) for s in tail], COL_LINE_SOFT, 1.5, 'LINE_STRIP')
 
+        self._draw_mirror_line(context, plane)
         axis = getattr(self, "axis", None)
         if (self.stage == 'DRAW' and axis and self.pts and self.hover is not None
                 and not self.lmb_down and not self.closing):
@@ -3681,6 +3989,27 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 _draw_points([to_w(self.pts[0]["co"])], COL_FIRST, 13.0 if self.closing else 9.0)
             if self.hover is not None and not self.closing and not self.lmb_down:
                 _draw_hover(to_w(self.hover), self.snap_kind)
+
+    def _draw_mirror_line(self, context, plane):
+        """The mirror line, dashed, through the first click (through the mouse before it, and
+        through the middle of a quick shape being sized)."""
+        axis = self._settings(context).mirror
+        at = self.mirror_at
+        if at is None:
+            at = self.hover if self.plane is None else self._first_centre()
+        if axis == 'OFF' or self.stage != 'DRAW' or at is None:
+            return
+        k = 1 if axis == 'X' else 0  # the line runs along the drawing's y for a left / right mirror
+        vals = [at[k]] + [p["co"][k] for ring in [*self.rings_done, self.pts] for p in ring]
+        if self.hover is not None:
+            vals.append(self.hover[k])
+        lo, hi = min(vals), max(vals)
+        pad = max((hi - lo) * 0.5, 1.0)
+        lo, hi = lo - pad, hi + pad
+        n = 48
+        line = [self._pos((at[0], lo + (hi - lo) * i / n) if axis == 'X' else (lo + (hi - lo) * i / n, at[1]),
+                          0.0, plane) for i in range(n + 1)]
+        _draw_lines([w for i in range(0, n, 2) for w in (line[i], line[i + 1])], COL_MIRROR, 1.5)
 
     def _draw_lengths(self, context):
         """Length label at the middle of every edge, the one being drawn brightest."""
@@ -4565,6 +4894,8 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         ("view3d.shape_draw_mode", {"type": 'R', "value": 'PRESS'}, {"properties": [("mode", 'RECT')]}),
         ("view3d.shape_draw_mode", {"type": 'C', "value": 'PRESS'}, {"properties": [("mode", 'CIRCLE')]}),
         ("wm.call_menu", {"type": 'Q', "value": 'PRESS'}, {"properties": [("name", "VIEW3D_MT_shape_draw_shapes")]}),
+        ("wm.context_cycle_enum", {"type": 'M', "value": 'PRESS'},
+         {"properties": [("data_path", "scene.shape_draw.mirror"), ("wrap", True)]}),
         # The grid / face highlight / snap dot before the first click (passes the event on)
         ("view3d.shape_draw_hover", {"type": 'MOUSEMOVE', "value": 'ANY', "any": True}, None),
     )
@@ -4586,6 +4917,7 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         sub.prop(s, "snap_step", text="Step")
         layout.prop(s, "snap_geometry", text="", icon='SNAP_VERTEX')
         layout.prop(s, "axis_lock")
+        layout.prop(s, "mirror", text="", icon='MOD_MIRROR')
         layout.prop(s, "on_surface")
         props = tool.operator_properties("view3d.shape_draw")
         layout.prop(props, "attach", text="Attach")

@@ -883,6 +883,88 @@ def mat_check():
     bpy.context.scene.shape_draw.mode = 'OUTLINE'
 
 
+def mirror_key():
+    """M with the tool, before any click, turns Mirror on."""
+    s = bpy.context.scene.shape_draw
+    s.mode, s.mirror = 'OUTLINE', 'OFF'
+    a = px(-4, -0.5)
+    move(a)
+    key('M', a)
+
+
+def mirror_key_check():
+    s = bpy.context.scene.shape_draw
+    check("mirror: M turns it on", s.mirror == 'X', s.mirror)
+
+
+def mirror_draw():
+    """Half a house from the line through the first click; clicking back on the line closes it.
+    M three times while drawing goes round to Left / Right again. RMB then Enter mirrors it once
+    only. Then H and a square hole on the right, which gets its twin on the left."""
+    state["names"] = {o.name for o in bpy.data.objects}
+    a, b, c, d = px(-4, -0.5), px(-3, -0.5), px(-3, 0.5), px(-4, 1.5)
+    click(a)
+    for _ in range(3):
+        key('M', a)
+    for xy in (b, c, d):
+        click(xy)
+    key('RIGHTMOUSE', d)
+    key('RET', d)
+    key('H', d)
+    e = px(-3.75, -0.25)
+    key('R', e)
+    drag(e, px(-3.25, 0.25))
+    type_text("1", e)
+    key('RET', e)
+
+
+def mirror_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    s = bpy.context.scene.shape_draw
+    check("mirror: M while drawing goes round", s.mirror == 'X', s.mirror)
+    xs = [q["co"][0] for q in d["points"]] if d else []
+    cx = (min(xs) + max(xs)) * 0.5 if xs else 0.0
+    check("mirror: half a house closed on the line makes the whole house", len(xs) == 6
+          and sorted(round(x - cx, 4) for x in xs) == sorted(round(cx - x, 4) for x in xs), xs)
+    v = volume(ob) if ob else 0.0
+    check("mirror: the hole drawn on the right has its twin", d is not None and len(d["holes"]) == 2
+          and abs(v - 2.5) < 0.01, (d and len(d["holes"]), v))
+    if ob is not None:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def mirror_rect():
+    """A rectangle with Mirror on: the line runs through its middle, so a round hole drawn on its
+    right gets its twin inside it, not off past its corner. Both touch the rectangle's sides."""
+    a = px(-5, -0.5)
+    move(a)
+    key('R', a)
+    drag(a, px(-3.5, 1.5))
+    key('H', a)
+    c = px(-3.75, 0.5)
+    key('C', c)
+    drag(c, px(-3.5, 0.5))
+    type_text("1", c)
+    key('RET', c)
+
+
+def mirror_rect_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    v = volume(ob) if ob else 0.0
+    def box(ring):
+        return [round(f(q["co"][k] for q in ring), 3) for f in (min, max) for k in (0, 1)]
+    check("mirror: a hole mirrors across the rectangle's middle", d is not None and len(d["holes"]) == 2
+          and abs(v - (3 - 2 * math.pi * 0.0625)) < 0.02, d and (v, box(d["points"]), [box(h) for h in d["holes"]]))
+    check("mirror: no modal left", not modal_ops(), modal_ops())
+    s = bpy.context.scene.shape_draw
+    s.mode, s.mirror = 'OUTLINE', 'OFF'
+
+
 def face_hover():
     """Hovering over the block's side with the tool highlights that face before any click."""
     move(px(8.0, 0.2, 1.0))
@@ -919,7 +1001,8 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
          switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
          fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
-         fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, mat_draw, mat_check, preview_step,
+         fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, mat_draw, mat_check, mirror_key, mirror_key_check,
+         mirror_draw, mirror_check, mirror_rect, mirror_rect_check, preview_step,
          preview_check]
 
 
