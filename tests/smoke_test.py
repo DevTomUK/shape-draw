@@ -2,7 +2,8 @@
 import math, os, sys, types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 bpy = types.ModuleType("bpy")
-bpy.types = types.SimpleNamespace(PropertyGroup=object, Operator=object, Panel=object, WorkSpaceTool=object, Menu=object)
+bpy.types = types.SimpleNamespace(PropertyGroup=object, Operator=object, Panel=object, WorkSpaceTool=object, Menu=object,
+                            VectorFont=object)
 _p = lambda *a, **k: None
 bpy.props = types.SimpleNamespace(**{n: _p for n in ["StringProperty", "EnumProperty", "BoolProperty", "IntProperty",
     "FloatProperty", "FloatVectorProperty", "PointerProperty", "CollectionProperty"]})
@@ -72,7 +73,7 @@ opts = types.SimpleNamespace(sides=6, star_points=5, teeth=12, petals=6, star_in
 def area_of(pts, res=64):
     return abs(sd.signed_area([q[0] for q in sd.dedupe_ring(sd.sample_outline(pts, res))]))
 for mode, (_name, _icon, family, count, amount, _tip) in sd.SHAPES.items():
-    if family == 'OUTLINE':
+    if family == 'OUTLINE' or mode == 'TEXT':  # text needs Blender's fonts: headless test
         continue
     for a, b in (((0, 0), (2, 1)), ((1, 1), (-1, -2))):
         if family == 'BOX':

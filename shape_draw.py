@@ -653,6 +653,70 @@ def radial_shape(mode, c, r, ang, s):
     return []
 
 
+_TEXTS = {}  # (text, font name): (outlines at size 1, their bounds)
+
+
+def text_outlines(body, font=None):
+    """The outlines of `body` set in `font` (Blender's own when None) at size 1, each letter's
+    outline and the holes in it as separate point lists, and their bounds. Kept for reuse."""
+    key = (body, font.name if font is not None else "")
+    got = _TEXTS.get(key)
+    if got is not None:
+        return got
+    rings = []
+    cu = bpy.data.curves.new("Shape Draw text", 'FONT')
+    ob = None
+    try:
+        cu.body = body
+        if font is not None:
+            cu.font = font
+        ob = bpy.data.objects.new("Shape Draw text", cu)
+        splines = ob.to_curve(bpy.context.evaluated_depsgraph_get(), apply_modifiers=False).splines
+        for sp in splines:
+            if sp.type != 'BEZIER' or len(sp.bezier_points) < 2:
+                continue
+            ring = []
+            for b in sp.bezier_points:
+                co = (b.co.x, b.co.y)
+                # straight edges come with handles a third of the way along: drop them
+                h_in = co if b.handle_left_type == 'VECTOR' else (b.handle_left.x, b.handle_left.y)
+                h_out = co if b.handle_right_type == 'VECTOR' else (b.handle_right.x, b.handle_right.y)
+                smooth = {b.handle_left_type, b.handle_right_type} <= {'ALIGNED', 'AUTO'}
+                ring.append({"co": co, "h_in": h_in, "h_out": h_out, "smooth": smooth})
+            rings.append(ring)
+        ob.to_curve_clear()
+    finally:
+        if ob is not None:
+            bpy.data.objects.remove(ob)
+        bpy.data.curves.remove(cu)
+    xy = [s[0] for r in rings for s in sample_outline(r, 8)]
+    bounds = (min(p[0] for p in xy), min(p[1] for p in xy), max(p[0] for p in xy), max(p[1] for p in xy)) \
+        if xy else None
+    if len(_TEXTS) >= 16:
+        _TEXTS.pop(next(iter(_TEXTS)))
+    _TEXTS[key] = (rings, bounds)
+    return rings, bounds
+
+
+def text_in_box(body, font, a, b):
+    """The text's outlines as big as fits in the box from a to b, in the middle of it."""
+    rings, bounds = text_outlines(body, font)
+    x0, y0, w, h = box_frame(a, b)
+    if not rings or bounds is None or w < 1e-9 or h < 1e-9:
+        return []
+    tw, th = bounds[2] - bounds[0], bounds[3] - bounds[1]
+    if tw < 1e-9 or th < 1e-9:
+        return []
+    k = min(w / tw, h / th)
+    ox = x0 + (w - tw * k) / 2 - bounds[0] * k
+    oy = y0 + (h - th * k) / 2 - bounds[1] * k
+
+    def place(p):
+        return (ox + p[0] * k, oy + p[1] * k)
+    return [[{"co": place(q["co"]), "h_in": place(q["h_in"]), "h_out": place(q["h_out"]), "smooth": q["smooth"]}
+             for q in r] for r in rings]
+
+
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
@@ -686,6 +750,8 @@ SHAPES = {
     'FLOWER': ("Flower", 'OUTLINER_OB_FORCE_FIELD', 'RADIAL', "petals", "petal_depth",
                "Round petals (wheel), depth (Shift wheel)"),
     'ARROW': ("Arrow", 'SORT_DESC', 'ARROW', None, "arrow_shaft", "Tail to tip"),
+    'TEXT': ("Text", 'OUTLINER_OB_FONT', 'BOX', None, None,
+             "Words in any font, as big as the box you drag (type them in the tool's Text box)"),
 }
 SHAPE_ITEMS = tuple((k, v[0], v[5], v[1], i) for i, (k, v) in enumerate(SHAPES.items()))
 COUNT_LABEL = {"sides": "sides", "star_points": "points", "teeth": "teeth", "petals": "petals"}
@@ -721,6 +787,9 @@ class ShapeDrawSettings(bpy.types.PropertyGroup):
                                default=0.4, min=0.05, max=0.95, subtype='FACTOR')
     corner_radius: FloatProperty(name="Corner Radius", default=0.25, min=0.0, soft_max=5.0,
                                  subtype='DISTANCE', unit='LENGTH')
+    text: StringProperty(name="Text", default="Text", description="What the Text shape spells out")
+    font: PointerProperty(type=bpy.types.VectorFont, name="Font",
+                          description="The Text shape's font (Blender's own when empty)")
     snap_geometry: BoolProperty(
         name="Snap to Geometry",
         description="Snap to the corners, edge middles and edges of the face you're drawing on "
@@ -975,6 +1044,26 @@ def _bbox(poly):
     xs = [q[0] for q in poly]
     ys = [q[1] for q in poly]
     return min(xs), max(xs), min(ys), max(ys)
+
+
+def fill_tris(polys, eps=1e-9):
+    """Triangles filling closed 2D rings even-odd, as the caps are built: holes open, pieces
+    in them filled, overlaps open. Returns (points, triangles); points where rings cross are
+    added after the rings' own."""
+    pts, edges, loops = [], [], []
+    for poly in polys:
+        at, n = len(pts), len(poly)
+        pts += poly
+        edges += [(at + k, at + (k + 1) % n) for k in range(n)]
+        idx = list(range(at, at + n))
+        loops.append(idx if signed_area(poly) > 0 else idx[::-1])
+    if not pts:
+        return [], []
+    try:
+        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], edges, loops, 1, eps)
+    except Exception:
+        return [], []
+    return [(v[0], v[1]) for v in out[0]], [t for t, inside in zip(out[2], out[5], strict=True) if len(inside) % 2]
 
 
 def _piece_groups(polys):
@@ -2634,6 +2723,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     # where wrapping starts from (the first click, in drawing coordinates)
     wrap_anchor: FloatVectorProperty(size=2, options={'HIDDEN', 'SKIP_SAVE'})
     has_wrap_anchor: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    # a Text shape: set again from its words, so they can be changed here
+    is_text: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    text: StringProperty(name="Text", description="What the shape spells out", options={'SKIP_SAVE'})
+    text_font: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    text_box: FloatVectorProperty(size=4, options={'HIDDEN', 'SKIP_SAVE'})  # the box dragged, corner to corner
 
     @classmethod
     def poll(cls, context):
@@ -2643,6 +2737,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         layout = self.layout
         layout.use_property_split = True
         target = bpy.data.objects.get(self.target) if self.target else None
+        if self.is_text:
+            layout.prop(self, "text")
         col = layout.column()
         col.active = target is not None
         col.row().prop(self, "attach", expand=True)
@@ -2699,6 +2795,14 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     def execute(self, context):
         pts = [_point_dict(p) for p in self.points]
+        extra = [[_point_dict(p) for p in ring.points] for ring in getattr(self, "rings", ())]
+        if self.is_text:
+            font = bpy.data.fonts.get(self.text_font) if self.text_font else None
+            words = text_in_box(self.text, font, self.text_box[:2], self.text_box[2:]) if self.text.strip() else []
+            if words:
+                pts, extra = words[0], words[1:]
+            else:
+                self.report({'WARNING'}, "No letters to draw, so the text is as it was")
         if len(pts) < 3 and not (len(pts) == 2 and any(p["smooth"] for p in pts)):
             self.report({'WARNING'}, "A shape needs at least 3 points")
             return {'CANCELLED'}
@@ -2708,8 +2812,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.report({'WARNING'}, "Shape is too small")
             return {'CANCELLED'}
         holes, hole_samples = [], []  # holes in it and pieces beside it
-        for ring in getattr(self, "rings", ()):
-            h = [_point_dict(p) for p in ring.points]
+        for h in extra:
             s = dedupe_ring(sample_outline(h, self.resolution))
             if len(s) >= 3:
                 holes.append(h)
@@ -3022,18 +3125,6 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 if smap.ok:
                     self.wrapper, self.smap = w, smap
 
-    def _resolved(self, bases):
-        """resolve_rings on the preview's outlines, worked out again only when they change
-        (the same list back when they don't cross or touch)."""
-        key = tuple(tuple(b) for b in bases)
-        got = getattr(self, "_resolve_cache", None)
-        if got is None or got[0] != key:
-            plain = sum(len(b) for b in bases) > 4000 or any(len(b) < 3 for b in bases)
-            fixed = bases if plain else resolve_rings(bases)
-            got = (key, None if fixed is bases else fixed)
-            self._resolve_cache = got
-        return bases if got[1] is None else got[1]
-
     def _lock_on_snap(self, xy):
         """A first click snapped to the object's geometry: start the plane right there."""
         sw = getattr(self, "snap_world", None)
@@ -3158,6 +3249,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.q_anchor = None
         self.q_end = None
         self.q_tip = None
+        self.q_extra = []
         self.len_typed = ""
         context.area.header_text_set(None)
         context.workspace.status_text_set(self._draw_hint())
@@ -3198,7 +3290,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return
         s = self._settings(context)
         family = shape_family(self.mode)
-        if family == 'BOX':
+        if self.mode == 'TEXT':
+            self.q_square = False
+            words = text_in_box(s.text, s.font, self.q_anchor, self.q_end) if s.text.strip() else []
+            self.pts, self.q_extra = (words[0], words[1:]) if words else ([], [])
+            self.q_text = (s.text, s.font.name if s.font else "", (*self.q_anchor, *self.q_end))
+        elif family == 'BOX':
             self.q_square = event.shift
             self.pts = box_shape(self.mode, self.q_anchor, self.q_end, s, square=event.shift)
         elif family == 'ARROW':
@@ -3352,7 +3449,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.rings_done = []  # outlines already closed, when adding holes / pieces (H)
         self.mirror_at = None     # where the mirror line runs through (the first click)
         self.mirror_half = None   # the half drawn, while extruding the whole mirrored outline
-        self.mirror_added = 0     # mirrored copies added for the outline being extruded
+        self.rings_added = 0     # outlines added with the one being extruded (mirror twins, letters)
+        self.q_extra = []        # a quick shape's other outlines (a text's letters)
+        self.q_text = None       # (text, font name, box) of a Text shape
         self.on_axis = False
         self.plane = None
         self.wrapper = self.smap = None
@@ -3414,10 +3513,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         return m if m is not None and self.mode == 'OUTLINE' and pts and on_mirror(pts[0]["co"], *m) else None
 
     def _first_centre(self):
-        """The middle of the first outline: the mirror line runs through it for a quick shape,
-        or when Mirror is turned on after the first outline is done."""
-        first = self.rings_done[0] if self.rings_done else self.pts
-        return bounds_center([s[0] for s in sample_outline(first, 12)]) if first else None
+        """The middle of what's drawn so far: the mirror line runs through it for a quick shape
+        (all of a text), or when Mirror is turned on after the first outline is done."""
+        xy = [s[0] for r in [*self.rings_done, self.pts, *getattr(self, "q_extra", ())] if r
+              for s in sample_outline(r, 12)]
+        return bounds_center(xy) if xy else None
 
     def _cycle_mirror(self, context):
         s = self._settings(context)
@@ -3439,7 +3539,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         makes a hole (inside a hole, a piece again); beside it, another piece."""
         self.rings_done.append(self.pts)
         self.pts = []
-        self.mirror_half, self.mirror_added = None, 0
+        self.mirror_half, self.rings_added = None, 0
+        self.text_alone = False
         self.stage = 'DRAW'
         self.typed = ""
         self.len_typed = ""
@@ -3515,17 +3616,24 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         context.area.header_text_set(None)
         self.stage = 'EXTRUDE'
         self.lmb_down = False
-        self.mirror_half, self.mirror_added = None, 0
+        self.mirror_half, self.rings_added = None, 0
         if mirror and self.mirror_at is None and self._settings(context).mirror != 'OFF':
             self.mirror_at = self._first_centre()
+        extra, self.q_extra = list(getattr(self, "q_extra", ())), []
+        # a Text shape on its own can have its words changed in the redo panel
+        self.text_alone = self.mode == 'TEXT' and not self.rings_done and mirror
         m = self._mirror_now(context) if mirror else None
+        twins = []
         if m is not None and self.pts:
+            side = mirror_side(self.pts, *m)
             if self._half(context, self.pts) is not None:
                 self.mirror_half = self.pts
                 self.pts = mirror_outline(self.pts, *m)
-            elif mirror_side(self.pts, *m):
-                self.rings_done.append(mirror_points(self.pts, *m))
-                self.mirror_added = 1
+            elif side and all(mirror_side(r, *m) == side for r in extra):  # wholly on one side
+                twins = [mirror_points(r, *m) for r in [self.pts, *extra]]
+                self.text_alone = False
+        self.rings_done += extra + twins
+        self.rings_added = len(extra) + len(twins)
         samples = [s for ring in [*self.rings_done, self.pts] for s in sample_outline(ring, 12)]
         self.anchor_xy = bounds_center([s[0] for s in samples])
         self.ex_base, self.ex_normal = self._to_world(self.anchor_xy), self.plane[1]
@@ -3551,6 +3659,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             for p in ring:
                 item = pr.points.add()
                 item.co, item.h_in, item.h_out, item.smooth = p["co"], p["h_in"], p["h_out"], p["smooth"]
+        self.is_text = bool(getattr(self, "text_alone", False)) and getattr(self, "q_text", None) is not None
+        if self.is_text:
+            self.text, self.text_font, self.text_box = self.q_text
         o, n, x = self.plane
         self.plane_origin, self.plane_normal, self.plane_xaxis = o, n, x
         self.height = self.cur_height
@@ -3669,9 +3780,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.typed = ""
             if self.mirror_half is not None:  # back to the half that was drawn
                 self.pts = self.mirror_half
-            for _ in range(self.mirror_added):
+            for _ in range(self.rings_added):
                 self.rings_done.pop()
-            self.mirror_half, self.mirror_added = None, 0
+            self.mirror_half, self.rings_added = None, 0
             context.area.header_text_set(None)
             context.workspace.status_text_set(self._draw_hint())
         elif v == 'PRESS' and t == 'H':
@@ -3866,6 +3977,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         to_w = lambda xy: self._pos(xy, 0.0, plane)  # noqa: E731
         self.crossing = False
         done = [r for r in getattr(self, "rings_done", ()) if len(r) >= 2]  # closed already (H)
+        if self.stage == 'DRAW':  # a text's other letters, while sizing it
+            done += [r for r in getattr(self, "q_extra", ()) if len(r) >= 2]
         half = self._half(context, pts) if self.stage == 'DRAW' else None
         whole = mirror_outline(pts, *half) if half is not None else pts
         closed = len(whole) >= 2 and (self.stage == 'EXTRUDE' or len(whole) >= 3)
@@ -3877,15 +3990,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if outlines:
             # translucent fill, holes left open. Only the drawn shape is filled; while extruding,
             # the rest is lines, so the shape stays readable instead of stacking up into a block.
-            # Outlines that cross or touch are filled as the mesh will be built.
-            fill = self._resolved(bases)
-            fill_s = wrapped if fill is bases else [self._wrap_samples(r) for r in fill]
-            fill_w = rings_w if fill is bases else [[to_w(s[0]) for s in sm] for sm in fill_s]
-            try:
-                tris = geometry.tessellate_polygon([[Vector((s[0][0], s[0][1], 0)) for s in sm] for sm in fill_s])
-            except Exception:
-                tris = []
-            _draw_tris([w for rw in fill_w for w in rw], list(tris), COL_FILL)
+            # Filled as the caps will be: letters side by side, holes, overlaps.
+            co2, tris = fill_tris([[s[0] for s in sm] for sm in wrapped])
+            n_ring = sum(len(rw) for rw in rings_w)
+            _draw_tris([w for rw in rings_w for w in rw] + [to_w(xy) for xy in co2[n_ring:]], tris, COL_FILL)
             # an outline that crosses itself: probably not what was meant. Checked on the plain
             # outlines (the extra wrap points can't add a crossing)
             bad = self._crossings([[q[0] for q in b] for b in bases])
@@ -3965,6 +4073,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             _draw_lines([to_w((o[0] - d[0], o[1] - d[1])), to_w((o[0] + d[0], o[1] + d[1]))], col, 1.5)
 
         if self.stage == 'DRAW' and self.mode != 'OUTLINE':
+            if self.mode == 'TEXT' and self.q_anchor is not None and self.q_end is not None:
+                x0, y0, w, h = box_frame(self.q_anchor, self.q_end)  # the box the words fit in
+                box = [to_w(xy) for xy in ((x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h))]
+                _draw_dashed(context, [(box[i], box[(i + 1) % 4]) for i in range(4)], COL_LINE_SOFT, 1.0)
             if self.q_anchor is not None:
                 if shape_family(self.mode) == 'RADIAL' and self.pts and self.q_tip is not None:
                     _draw_lines([to_w(self.q_anchor), to_w(self.q_tip)], COL_LINE_SOFT, 1.5)
@@ -4186,7 +4298,7 @@ class VIEW3D_OT_shape_draw_mode(bpy.types.Operator):
 
 # Menu layout: (column title, modes)
 SHAPE_MENU = (
-    ("Basic", ('OUTLINE', 'RECT', 'ROUNDED', 'SLOT', 'CIRCLE', 'ELLIPSE', 'SEMICIRCLE')),
+    ("Basic", ('OUTLINE', 'RECT', 'ROUNDED', 'SLOT', 'CIRCLE', 'ELLIPSE', 'SEMICIRCLE', 'TEXT')),
     ("Angles", ('TRIANGLE', 'RIGHT_TRIANGLE', 'DIAMOND', 'PARALLELOGRAM', 'TRAPEZOID', 'POLYGON')),
     ("Profiles", ('L_SHAPE', 'T_SHAPE', 'CHANNEL', 'CROSS')),
     ("Fun", ('STAR', 'GEAR', 'FLOWER', 'HEART', 'ARROW', 'CHEVRON')),
@@ -4903,6 +5015,9 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
     def draw_settings(context, layout, tool):
         s = context.scene.shape_draw
         layout.prop(s, "mode", text="")
+        if s.mode == 'TEXT':
+            layout.prop(s, "text", text="")
+            layout.template_ID(s, "font", open="font.open")
         _n, _i, _f, count, amount, _t = SHAPES[s.mode]
         if count or amount:
             row = layout.row(align=True)

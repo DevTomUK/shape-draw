@@ -9,7 +9,7 @@ import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=(), surface_material=''):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=(), surface_material='', text=None):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -28,6 +28,8 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     f.wrap, f.wrap_detail, f.fillet, f.fillet_segments = wrap, 32, fillet, 4
     f.wrap_method = method
     f.use_surface_material, f.surface_material = bool(surface_material), surface_material
+    f.is_text = text is not None
+    f.text, f.text_font, f.text_box = text if text is not None else ("", "", (0, 0, 0, 0))
     f.report = lambda lvl, msg: print("REPORT", lvl, msg)
     sd._point_dict = lambda p: {"co": p.co, "h_in": p.h_in, "h_out": p.h_out, "smooth": p.smooth}
     res = op_cls.execute(f, bpy.context)
@@ -336,7 +338,10 @@ opts = types.SimpleNamespace(sides=6, star_points=5, teeth=12, petals=6, star_in
                              petal_depth=0.35, thickness=0.33, slant=0.25, top_width=0.5, arrow_shaft=0.4,
                              corner_radius=0.25)
 for mode, (_name, icon, family, _count, _amount, _tip) in sd.SHAPES.items():
-    if family == 'BOX':
+    more = []
+    if mode == 'TEXT':
+        pts, *more = sd.text_in_box("Ag", None, (0, 0), (2, 1.5))
+    elif family == 'BOX':
         pts = sd.box_shape(mode, (0, 0), (2, 1.5), opts)
     elif family == 'RADIAL':
         pts = sd.radial_shape(mode, (0, 0), 1.0, 0.3, opts)
@@ -344,7 +349,7 @@ for mode, (_name, icon, family, _count, _amount, _tip) in sd.SHAPES.items():
         pts = sd.arrow_points((0, 0), (2, 0.5), opts.arrow_shaft)
     else:
         continue
-    res, ob = run(pts, 0.5)
+    res, ob = run(pts, 0.5, rings=more)
     v = volume(ob)
     print("LIBRARY", mode, res, len(ob.data.vertices), v)
     assert res == {'FINISHED'} and v[1] and v[0] > 0 and manifold(ob), mode
@@ -811,5 +816,41 @@ run(sd.rect_points((-0.25, -0.25), (0.25, 0.25)), 0.5, attach='CUT', target=cube
     rings=[sd.rect_points((0, -0.1), (0.5, 0.1))])
 print("CUT_NOTCH", round(before - volume(cube)[0], 4))
 assert abs((before - volume(cube)[0]) - 0.5 * (0.25 - 0.05 + 0.05)) < 1e-3
+
+# 0.4: text, each letter's outline and the holes in it
+rings_o, bounds_o = sd.text_outlines("O")
+assert len(rings_o) == 2 and bounds_o[2] > bounds_o[0] and bounds_o[3] > bounds_o[1]
+assert sd.text_outlines("O")[0] is rings_o  # kept for reuse
+words = sd.text_in_box("Hi!", None, (4, 3), (0, 1))  # dragged either way round
+xy = [s[0] for r in words for s in sd.sample_outline(r, 12)]
+x0, x1, y0, y1 = min(p[0] for p in xy), max(p[0] for p in xy), min(p[1] for p in xy), max(p[1] for p in xy)
+print("TEXT_BOX", len(words), [round(v, 3) for v in (x0, x1, y0, y1)])
+assert len(words) >= 4 and x0 >= -1e-6 and x1 <= 4 + 1e-6 and y0 >= 1 - 1e-6 and y1 <= 3 + 1e-6
+assert abs(x1 - x0 - 4) < 1e-6 or abs(y1 - y0 - 2) < 1e-6  # fills the box one way
+assert abs((x0 + x1) / 2 - 2) < 1e-6 and abs((y0 + y1) / 2 - 2) < 1e-6  # in the middle of it
+assert sd.text_in_box("   ", None, (0, 0), (1, 1)) == [] and sd.text_in_box("A", None, (0, 0), (0, 1)) == []
+# straight edges stay straight (no handles), so walls between them shade flat
+straight = [q for r in sd.text_outlines("H")[0] for q in r]
+assert straight and all(q["h_in"] == q["co"] and q["h_out"] == q["co"] for q in straight)
+res, ob = run(words[0], 0.25, rings=words[1:])
+print("TEXT", res, len(ob.data.vertices), volume(ob))
+assert res == {'FINISHED'} and volume(ob)[1] and volume(ob)[0] > 0.1
+# the redo panel sets it again from its words: changed words, same box
+box = (0.0, 0.0, 3.0, 1.0)
+o_words = sd.text_in_box("O", None, box[:2], box[2:])
+res, ob = run(o_words[0], 0.5, rings=o_words[1:], text=("O", "", box))
+v_o = volume(ob)[0]
+res, ob = run(o_words[0], 0.5, rings=o_words[1:], text=("OO", "", box))
+d = sd.load_outline(ob)
+print("TEXT_REDO", v_o, volume(ob), len(d["holes"]))
+assert len(d["holes"]) == 3 and volume(ob)[1] and volume(ob)[0] > v_o  # two Os side by side fill the box
+res, ob = run(o_words[0], 0.5, rings=o_words[1:], text=("  ", "", box))  # no letters: kept as it was
+assert abs(volume(ob)[0] - v_o) < 1e-6 and len(sd.load_outline(ob)["holes"]) == 1
+# on a ball, wrapped
+bpy.ops.mesh.primitive_uv_sphere_add(radius=2.0, segments=64, ring_count=32, location=(40, 0, 0))
+ball5 = bpy.context.active_object
+w2 = sd.text_in_box("AB", None, (-1, -0.4), (1, 0.4))
+res, ob = run(w2[0], 0.1, rings=w2[1:], target=ball5.name, origin=(40, 0, 2.0))
+assert volume(ob)[1] and sd.load_outline(ob)["wrap_target"] == ball5.name
 
 print("ALL_OK")

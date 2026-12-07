@@ -963,6 +963,48 @@ def mirror_rect_check():
     check("mirror: no modal left", not modal_ops(), modal_ops())
     s = bpy.context.scene.shape_draw
     s.mode, s.mirror = 'OUTLINE', 'OFF'
+    if ob is not None:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def text_draw():
+    """Text: the words from the tool's Text box, as big as the 2 x 1 box dragged; then the height."""
+    s = bpy.context.scene.shape_draw
+    s.mode, s.text = 'TEXT', "AO"
+    a = px(-5, -0.5)
+    move(a)
+    drag(a, px(-3, 0.5))
+    type_text(".5", a)
+    key('RET', a)
+
+
+def text_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    check("text: A and O, holes and all", d is not None and len(d["holes"]) == 3, d and len(d["holes"]))
+    size = dims(ob) if ob else [0, 0, 0]
+    check("text: as big as fits the box", size[0] <= 2.0 and size[1] <= 1.0 and (size[0] > 1.99 or size[1] > 0.99)
+          and size[2] == 0.5, size)
+    ops = bpy.context.window_manager.operators
+    op = ops[-1] if len(ops) else None
+    check("text: the redo panel has the words", op is not None and op.is_text and op.text == "AO",
+          op and (op.is_text, op.text))
+    state["text"] = ob.name if ob else ""
+    if op is not None:
+        op.text = "OOO"
+        win, area, region = ui()
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.ed.undo_redo()
+
+
+def text_redo_check():
+    obs = [o for o in bpy.data.objects if o.name not in state["names"] and sd.load_outline(o)]
+    d = sd.load_outline(obs[0]) if len(obs) == 1 else None
+    check("text: changed in the redo panel", d is not None and len(d["holes"]) == 5, d and len(d["holes"]))
+    bpy.context.scene.shape_draw.mode = 'OUTLINE'
+    state["names"] = {o.name for o in bpy.data.objects}
 
 
 def face_hover():
@@ -1002,7 +1044,8 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
          fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
          fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, mat_draw, mat_check, mirror_key, mirror_key_check,
-         mirror_draw, mirror_check, mirror_rect, mirror_rect_check, preview_step,
+         mirror_draw, mirror_check, mirror_rect, mirror_rect_check,
+         text_draw, text_check, text_redo_check, preview_step,
          preview_check]
 
 
