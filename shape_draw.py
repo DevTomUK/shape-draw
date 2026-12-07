@@ -47,7 +47,7 @@ Edit Outline (E over a shape with the tool active, the tool header, or the Objec
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 3, 2),
+    "version": (0, 4, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -4133,8 +4133,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return
         live = len(pts) > len(self.pts) or self.lmb_down  # last edge follows the mouse
         edges = [(i, i + 1) for i in range(len(pts) - 1)]
-        if len(pts) >= 3:
-            edges.append((len(pts) - 1, 0))  # closing edge
+        if len(pts) >= 3 and self._half(context, pts) is None:
+            edges.append((len(pts) - 1, 0))  # closing edge (half an outline closes on the mirror line instead)
         family = shape_family(self.mode)
         if family in {'RADIAL', 'ARROW'}:
             self._draw_radius(context, plane)

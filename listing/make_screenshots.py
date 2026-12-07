@@ -72,9 +72,13 @@ def clear_scene():
 
 
 def build(points, height, origin=(0, 0, 0), normal=(0, 0, 1), xaxis=(1, 0, 0), bevel=0.0,
-          free_only=True, attach='OFF', target='', taper=1.0, symmetric=False, wrap=True, fillet=0.0):
-    """Run the operator's execute() as the redo panel would."""
-    f = NS(points=[NS(**p) for p in points], plane_origin=origin, plane_normal=normal,
+          free_only=True, attach='OFF', target='', taper=1.0, symmetric=False, wrap=True, fillet=0.0,
+          rings=()):
+    """Run the operator's execute() as the redo panel would. `rings`: holes and other pieces."""
+    f = NS(points=[NS(**p) for p in points], rings=[NS(points=[NS(**p) for p in r]) for r in rings],
+           wrap_method='WALK', use_surface_material=False, surface_material='',
+           is_text=False, text="", text_font="", text_box=(0.0, 0.0, 0.0, 0.0),
+           plane_origin=origin, plane_normal=normal,
            plane_xaxis=xaxis, height=height, output='MESH', bevel=bevel, bevel_segments=3,
            bevel_free_only=free_only, resolution=24, attach=attach, target=target,
            taper=taper, symmetric=symmetric, wrap=wrap, wrap_detail=40, fillet=fillet, fillet_segments=5,
@@ -127,7 +131,8 @@ class Overlay:
                         anchor_xy=(0, 0), height_zero=0.0, closing=False, attach='OFF', axis=None,
                         mode='OUTLINE', q_anchor=None, q_end=None, q_tip=None, q_square=False,
                         snap_kind=None, cur_taper=1.0, cur_symmetric=False, wrapper=None, smap=None, output='MESH',
-                        wrap_anchor=(0.0, 0.0),
+                        wrap_anchor=(0.0, 0.0), rings_done=[], q_extra=[], q_text=None, mirror_at=None,
+                        mirror_half=None, rings_added=0, text_alone=False,
                         ex_base=None, ex_normal=None)
         for k, v in {**defaults, **state}.items():
             setattr(s, k, v)
@@ -357,10 +362,60 @@ def shot_cog():
     view((0.2, 0.0, 0.3), 6.8, (0.9, 0, 0.35))
 
 
+def shot_holes_text():
+    """Holes and pieces, and text: a name plate with screw holes, a cog with a hub in its hole,
+    and words wrapped round a cylinder."""
+    OVERLAY.hide()
+    clear_scene()
+    s = bpy.context.scene.shape_draw
+    s.mirror = 'OFF'
+    up = math.pi / 2
+    screws = [sd.circle_points((x, y), 0.2) for x in (-2.75, 2.75) for y in (-0.85, 0.85)]
+    plate = paint(build(sd.box_shape('ROUNDED', (-3.2, -1.3), (3.2, 1.3), s), 0.3, bevel=0.03,
+                        free_only=False, rings=screws), (0.32, 0.42, 0.55))
+    plate.name = "Plate"
+    words = sd.text_in_box("SHAPES", None, (-2.3, -0.7), (2.3, 0.7))
+    paint(build(words[0], 0.2, origin=(0, 0, 0.3), rings=words[1:], target="Plate", attach='PARENT',
+                bevel=0.01, free_only=True))
+    cog = sd.gear_points((4.4, 2.6), 1.3, up, 14, 0.2)
+    paint(build(cog, 0.5, bevel=0.03, free_only=False,
+                rings=[sd.circle_points((4.4, 2.6), 0.7), sd.polygon_points((4.4, 2.6), 0.4, up, 6)]),
+          (0.35, 0.75, 0.55))
+    bpy.ops.mesh.primitive_cylinder_add(radius=1.0, depth=2.2, vertices=64, location=(-3.7, 2.9, 1.1))
+    cyl = bpy.context.active_object
+    cyl.name = "Cylinder"
+    for f in cyl.data.polygons:
+        f.use_smooth = len(f.vertices) == 4
+    cyl.active_material = material("Ball", (0.32, 0.42, 0.55))
+    face = Vector((0.532, -0.847, 0))  # the side of the cylinder that faces the camera
+    words = sd.text_in_box("Hello", None, (-0.85, -0.3), (0.85, 0.3))
+    paint(build(words[0], 0.12, origin=Vector((-3.7, 2.9, 1.1)) + face, normal=face,
+                xaxis=(-face.y, face.x, 0),
+                rings=words[1:], target=cyl.name, attach='PARENT', bevel=0.01, free_only=True))
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    view((0.3, 1.0, 0.7), 11.5, (1.05, 0, 0.32))
+
+
+def shot_mirror():
+    """Mirror: the right half of a shield drawn, the left half follows."""
+    OVERLAY.hide()
+    clear_scene()
+    s = bpy.context.scene.shape_draw
+    s.mode, s.mirror = 'OUTLINE', 'X'
+    x = 2.0  # off the world's Y axis, so the mirror line shows
+    pts = [corner(x, 1.6), corner(x + 1.7, 2.0),
+           smooth(x + 1.5, 0.0, (x + 1.75, 0.9), (x + 1.25, -0.9))]
+    OVERLAY.show(pts=pts, plane=GROUND, hover=(x, -2.0), mirror_at=(x, 1.6))
+    view((x, 0.0, 0.0), 7.6, (0.8, 0, 0.3))
+
+
 SHOT_LIST = [("01-draw", shot_draw), ("02-shape-library", shot_library), ("03-wrap-on-a-sphere", shot_wrap),
              ("04-over-edges", shot_edges),
              ("05-cog", shot_cog), ("06-on-a-face", shot_on_face), ("07-extrude", shot_extrude),
-             ("08-typed-length", shot_typed), ("09-results", shot_results)]
+             ("08-typed-length", shot_typed), ("09-results", shot_results),
+             ("10-holes-and-text", shot_holes_text), ("11-mirror", shot_mirror)]
+ONLY = os.environ.get("SHAPE_DRAW_SHOTS")  # e.g. "10,11": retake just those
 
 
 def setup_ui():
@@ -394,6 +449,9 @@ def run():
 
     steps.append(first)
     for name, stage in SHOT_LIST:
+        if ONLY and name.split("-")[0] not in ONLY.split(","):
+            continue
+
         def do_stage(stage=stage):
             stage()
             for a in ui()[0].screen.areas:
@@ -418,6 +476,7 @@ def run():
 
     def done():
         OVERLAY.hide()
+        bpy.context.scene.shape_draw.mirror = 'OFF'
         print("SCREENSHOTS_OK")
         bpy.ops.wm.quit_blender()
         return None

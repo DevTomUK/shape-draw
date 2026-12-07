@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.0
+
+- Holes and separate pieces. Press H while pulling a shape up to draw another outline on the same
+  surface: inside the shape it cuts a hole, inside a hole it makes a piece again, and beside the
+  shape it adds another piece. Every shape in the library works this way, and so do taper, both
+  ways, Base Fillet, wrapping, cuts, joins and Curve output. Right-click drops the outline you're
+  on and goes back to the height. Edit Outline edits every outline of the shape.
+- Outlines that cross or touch still make a closed mesh. Where two overlap, the overlap is left
+  open like a hole: a hole drawn over the edge cuts a notch in the shape, and its part outside the
+  shape comes out solid. An outline that crosses itself (a bow tie) makes two pieces that meet at
+  a point.
+- Mirror (M while drawing, or in the tool header): draw half an outline and get the other half
+  mirrored, left / right or up / down, across a line through the first click. Draw from the line
+  and click back on it to close. With a library shape the line runs through its middle, and an
+  outline added with H on one side of the line gets a mirrored twin on the other.
+- Text shape (Q menu, first column): type the words in the tool header, pick a font, and drag a
+  box. The text fills it as big as fits, centred. Letters build like any other outline, holes and
+  all, so text extrudes, wraps, cuts and joins. Text drawn on its own keeps its words in the redo
+  panel, where you can change them.
+- Surface Material (on by default, in the tool header and redo panel): a shape drawn on an object
+  takes the material of the face it was drawn on. Joins and cuts use the object's own slot for
+  that material.
+- Shapes now have a UV map at real-world scale, with seams: the caps as drawn and the walls
+  unrolled below them, nothing overlapping. A wrapped shape is laid out from its flat drawing, so
+  a texture isn't stretched over the surface.
+- The preview fills outlines the same way the shape is built, so letters, holes and overlaps show
+  as they'll come out.
+- Curve output keeps the curves either side of a sharp corner between two curved edges (a cog's
+  rounded gaps), where it used to make both edges straight.
+
 ## 0.3.2
 
 - Blender 4.2: the dots for corners, curve handles and snapping show again, while drawing and

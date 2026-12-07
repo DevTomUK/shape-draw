@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/DevTomUK/shape-draw/actions/workflows/ci.yml/badge.svg)](https://github.com/DevTomUK/shape-draw/actions/workflows/ci.yml)
 
-Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth curves, then pull it up into a solid mesh in one go.
+Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth curves, then pull it up into a solid mesh in one go. Cut holes in it, add more pieces, mirror it as you draw, or spell out text.
 
 ![Drawing a bracket with curved edges, pulling it up, bevelling it and cutting a hole in its top](listing/demo.gif)
 
@@ -10,7 +10,7 @@ Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth 
 
 Blender 4.2 or newer.
 
-- **From Blender**: Edit > Preferences > Get Extensions, search for "Shape Draw". *(once it's published)*
+- **From Blender**: Edit > Preferences > Get Extensions, search for "Shape Draw".
 - **From a zip**: download `shape_draw-<version>.zip` from [Releases](https://github.com/DevTomUK/shape-draw/releases), then Edit > Preferences > Get Extensions > ⌄ menu > Install from Disk.
 
 ## Use
@@ -27,7 +27,8 @@ Pick **Draw Shape** in the toolbar (or Add > Draw Shape).
 | Ctrl | turn grid snapping off (edges still lock onto the X / Y axis) |
 | Backspace / Ctrl+Z | remove the last point |
 | P / R / C | outline / rectangle / circle (also before the first click) |
-| Q | every shape: polygons, stars, cogs, slots, brackets, arrows... |
+| Q | every shape: polygons, stars, cogs, slots, brackets, arrows, text... |
+| M | mirror: off, left / right, up / down |
 | Right-click / Esc | cancel |
 
 Points snap to the corners, edge middles and edges of the face you're drawing on (a cyan marker shows it), as well as to the grid.
@@ -37,6 +38,7 @@ Points snap to the corners, edge middles and edges of the face you're drawing on
 | Box shapes: click or drag | corner to corner (Shift for a square). Rectangle, rounded rectangle, slot, ellipse, triangles, diamond, parallelogram, trapezoid, cross, L bracket, T section, channel, chevron, heart |
 | Round shapes: click, then click or drag | centre, then size, turned to face the mouse (Shift: upright). Circle, semicircle, polygon, star, cog, flower |
 | Arrow: click, then click or drag | tail, then tip |
+| Text: click or drag | corner to corner: the words fill the box as big as they fit (type them and pick the font in the tool header) |
 | Type a number | exact radius / length |
 | Wheel or + - | sides, points, teeth or petals |
 | Shift+wheel or [ ] | depth, thickness or corner radius |
@@ -47,12 +49,29 @@ Points snap to the corners, edge middles and edges of the face you're drawing on
 | Type a number | exact height (- flips it) |
 | B | both ways from the drawing |
 | Wheel or [ ] | taper the far end (0% comes to a point: pyramids and cones) |
+| H | draw another outline: a hole inside the shape, another piece beside it |
 | Click / Enter | finish |
 | Right-click | back to drawing |
 
+### Holes, pieces and mirror
+
+While pulling a shape up, press **H** to draw another outline on the same surface, by hand or from the Q menu. Inside the shape it cuts a hole, inside a hole it makes a piece again, and beside the shape it adds another piece. Close it and you're back to the height, with every outline going up together (right-click drops the one you're on). Where outlines overlap, the overlap is left open, so a hole drawn over the edge cuts a notch.
+
+**Mirror** (M while drawing, or in the tool header) switches between off, left / right and up / down. The line runs through your first click: draw half an outline from the line and click back on it to close, and the other half is mirrored. With a library shape the line runs through its middle, and an outline added with H on one side of the line gets a twin on the other.
+
+### Text
+
+Pick **Text** from the Q menu, type the words and pick a font in the tool header, then drag a box: the text fills it as big as fits, centred. Letters build like any other outline, holes and all, so text extrudes, wraps onto curved objects, cuts and joins. Text drawn on its own keeps its words in the redo panel, where you can change them.
+
+![A name plate with screw holes and raised text, a cog with a hub in its hole, and words wrapped round a cylinder](listing/previews_16x9/10-holes-and-text.png)
+
+### Materials and UVs
+
+A shape drawn on an object takes the material of the face you drew on (**Surface Material**, on by default). Joins and cuts use the object's own slot for that material. Every shape gets a UV map at real-world scale, with seams: the caps as drawn and the walls unrolled below them. A wrapped shape is laid out from its flat drawing, so a texture isn't stretched over the surface.
+
 ### Edit an outline later
 
-With the Draw Shape tool active, point at a shape and press **E** (or select it and use **Edit Outline** in the tool header, the Object menu or the right-click menu). The outline comes back on the object, wherever it is now:
+With the Draw Shape tool active, point at a shape and press **E** (or select it and use **Edit Outline** in the tool header, the Object menu or the right-click menu). The outline comes back on the object, wherever it is now, with its holes and pieces:
 
 | Edit Outline | |
 | --- | --- |
@@ -70,7 +89,7 @@ The object is rebuilt in place and keeps its position, parent, modifiers and mat
 
 Click a sphere, a cylinder or any other object and the shape wraps onto it like a sticker: round curves and over edges, from a cylinder's flat top down its side or over the edge of a box. The height goes out from each face it sits on. Every click stays where you click on the surface, points snap to the object's vertices, and the snap grid bends over the surface with the shape.
 
-In the tool header (and redo panel), **Wrap to Surface** switches this on or off, with a choice of **Wrap** (like a sticker) or **Project** (straight down, like a projector, often better on lumpy organic surfaces). A shape on a single flat face stays a light, flat mesh. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut). Edges that cross, or an extrusion that would fold through itself, show in red before you commit.
+In the tool header (and redo panel), **Wrap to Surface** switches this on or off, with a choice of **Wrap** (like a sticker) or **Project** (straight down, like a projector, often better on lumpy organic surfaces). A shape on a single flat face stays a light, flat mesh. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut). An outline that crosses itself, or an extrusion that would fold through itself, shows in red before you commit.
 
 ![A star being pulled up on a ball, with a wrapped cog, a strip and a rounded hole](listing/previews_16x9/03-wrap-on-a-sphere.png)
 
@@ -78,7 +97,7 @@ In the tool header (and redo panel), **Wrap to Surface** switches this on or off
 
 Click a face of another object to start the shape on that face. Then use **Attach** in the redo panel to parent the shape to that object, join it in, or cut it in with a live boolean.
 
-Tool settings (header or N panel): shape and its options, grid step and snapping, snapping to geometry, Lock to Axis, Draw on Surfaces, Wrap to Surface, Base Fillet.
+Tool settings (header or N panel): shape and its options (and the words and font for Text), grid step and snapping, snapping to geometry, Lock to Axis, Mirror, Draw on Surfaces, Attach, Surface Material, Wrap to Surface, Base Fillet.
 
 ![Shapes from the library: a cog, star, pyramid, heart, slot with a fillet, cone, flower, arrow and a tapered rounded block](listing/previews_16x9/02-shape-library.png)
 

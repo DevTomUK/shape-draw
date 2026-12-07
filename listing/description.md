@@ -1,7 +1,7 @@
 <!-- Listing description. Paste into extensions.blender.org (Description) and Superhive (product page).
      Platform rules: only describe features in the published version, no Blender logo, no "Blender" in the name. -->
 
-**Draw the outline of a shape, curves and all, or pick one of 22 ready-made shapes, then pull it up into a solid on the ground, on a face or wrapped round a curved surface.**
+**Draw the outline of a shape, curves and all, pick one of 22 ready-made shapes or type some text, then pull it up into a solid on the ground, on a face or wrapped round a curved surface.**
 
 Shape Draw is a pen tool for modelling. Click out the outline you want, drag to make curved edges, close it, and move the mouse to give it height. You get a clean mesh with flat caps, crisp corners and smooth curved walls, ready to bevel.
 
@@ -9,14 +9,18 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 
 - **Corners and curves in one outline**: click for a sharp corner, click and drag for a smooth curved point.
 - **A library of 22 shapes** (press Q): rectangles, rounded rectangles, slots, ellipses, triangles, polygons, stars, cogs, flowers, hearts, arrows, crosses, L, T and U profiles and more. The mouse wheel sets the sides, points or teeth while you size them.
+- **Holes and pieces**: press H while pulling a shape up to draw another outline. Inside the shape it cuts a hole, beside the shape it adds another piece, and they all go up together.
+- **Mirror**: draw half an outline and get the other half mirrored, left / right or up / down.
+- **Text**: type the words, pick a font and drag a box. Letters build like any other shape, so text extrudes, wraps, cuts and joins.
 - **Draw on any surface, flat or curved**: click a face of another object and the shape starts on that face, with the face highlighted and a snap grid on it. On a sphere, a cylinder or a box the shape wraps over it like a sticker, round curves and over edges, with its height out from each face, and snaps to its vertices. Or project it straight down, for lumpy organic surfaces.
-- **Crossing warning**: edges that cross, or an extrusion that would fold through itself, show in red before you commit.
+- **Crossing warning**: an outline that crosses itself, or an extrusion that would fold through itself, shows in red before you commit.
 - **Base Fillet**: a rounded foot where the shape meets the surface, or a rounded edge on a hole.
 - **Precise when you need it**: snapping to the corners, edge middles and edges of the face you're drawing on, grid snapping, live edge lengths in your scene's units, typed edge lengths and heights, Shift for 15° angles, and edges that lock onto the grid axis when nearly lined up.
 - **Pull it up**: move the mouse to set the height, or type an exact number. B pulls both ways, and the wheel tapers the far end, all the way to a point for pyramids and cones.
 - **Attach to what you drew on**: parent to the object, join into it, or cut into it with a live boolean you can still move.
-- **Edit the outline later**: point at a shape and press E to move points, reshape curves, round corners, add or remove points and change the height. It rebuilds in place, keeping its modifiers, materials and parent.
-- **Tweak afterwards**: the redo panel changes height, bevel (with an *Only Free Edges* option that leaves the base sharp), mesh or curve output and curve smoothness.
+- **Edit the outline later**: point at a shape and press E to move points, reshape curves, round corners, add or remove points and change the height, on every outline of it. It rebuilds in place, keeping its modifiers, materials and parent.
+- **Ready to texture**: a shape drawn on an object takes the material of the face it was drawn on, and every shape gets a real-scale UV map with seams.
+- **Tweak afterwards**: the redo panel changes height, bevel (with an *Only Free Edges* option that leaves the base sharp), mesh or curve output, curve smoothness and a text's words.
 
 ### How to use
 
@@ -34,6 +38,7 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 | Backspace | remove the last point |
 | P / R / C | outline / rectangle / circle |
 | Q | all shapes |
+| M | mirror |
 | Wheel | sides, points, teeth |
 | E over a shape | edit its outline |
 | Right-click / Esc | cancel |
@@ -42,6 +47,7 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 | --- | --- |
 | Move the mouse / type a number | height |
 | B / wheel | both ways / taper |
+| H | add a hole or piece |
 | Click / Enter | finish |
 | Right-click | back to drawing |
 
