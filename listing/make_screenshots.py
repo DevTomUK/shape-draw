@@ -397,6 +397,58 @@ def shot_holes_text():
     view((0.3, 1.0, 0.7), 11.5, (1.05, 0, 0.32))
 
 
+def shot_showcase():
+    """Everything at once, for the featured image: a name plate with screw holes and raised
+    words, a mug with a word wrapped round it, a star on a ball, a fox's face drawn half and
+    mirrored, a cog with a hub in its hole, a cone and a heart."""
+    OVERLAY.hide()
+    clear_scene()
+    s = bpy.context.scene.shape_draw
+    s.mirror = 'OFF'
+    s.corner_radius = 0.3
+    up = math.pi / 2
+    slate, orange, green = (0.32, 0.42, 0.55), (0.85, 0.55, 0.25), (0.35, 0.75, 0.55)
+    yellow, pink = (0.95, 0.8, 0.3), (0.92, 0.42, 0.52)
+    screws = [sd.circle_points((x, y), 0.18) for x in (-2.85, 2.85) for y in (-0.8, 0.8)]
+    plate = paint(build(sd.box_shape('ROUNDED', (-3.3, -1.25), (3.3, 1.25), s), 0.3, bevel=0.03,
+                        free_only=False, rings=screws), slate)
+    plate.name = "Plate"
+    words = sd.text_in_box("SHAPE DRAW", None, (-2.6, -0.6), (2.6, 0.6))
+    paint(build(words[0], 0.2, origin=(0, 0, 0.3), rings=words[1:], target="Plate", attach='PARENT',
+                bevel=0.01, free_only=True), orange)
+    mug_mid = Vector((-4.6, 3.6, 1.15))
+    bpy.ops.mesh.primitive_cylinder_add(radius=1.1, depth=2.3, vertices=96, location=mug_mid)
+    mug = bpy.context.active_object
+    mug.name = "Mug"
+    for f in mug.data.polygons:
+        f.use_smooth = len(f.vertices) == 4
+    mug.active_material = material("Ball", slate)
+    face = Vector((0.29, -0.96, 0.0)).normalized()  # the side facing the camera
+    hello = sd.text_in_box("HELLO", None, (-0.9, -0.3), (0.9, 0.3))
+    paint(build(hello[0], 0.1, origin=mug_mid + face * 1.1, normal=face, xaxis=(-face.y, face.x, 0),
+                rings=hello[1:], target="Mug", attach='PARENT', bevel=0.01, free_only=True), yellow)
+    b = ball("Ball", 1.45, (4.5, 3.8, 1.45))
+    paint(build(sd.star_points((0, 0), 0.75, up + 0.3, 6, 0.5), 0.22, origin=(4.5, 3.8, 2.9), target=b.name,
+                attach='PARENT', bevel=0.02, fillet=0.05), green)
+    line = (0.0, 0.7)
+    half = [corner(0.0, 0.7), corner(1.25, 1.95), smooth(1.45, 0.4, (1.55, 0.95), (1.35, -0.15)),
+            smooth(0.55, -0.85, (0.95, -0.55), (0.25, -1.1)), corner(0.0, -1.35)]
+    eye = sd.box_shape('ELLIPSE', (0.3, 0.05), (0.85, 0.42), s)
+    fox = paint(build(sd.mirror_outline(half, 'X', line), 0.3, rings=[eye, sd.mirror_points(eye, 'X', line)],
+                      bevel=0.03, free_only=False), orange)
+    fox.location, fox.scale = (5.7, -0.2, 0.0), (0.85, 0.85, 0.85)
+    cog = paint(build(sd.gear_points((0, 0), 1.1, up, 14, 0.2), 0.45, bevel=0.03, free_only=False,
+                      rings=[sd.circle_points((0, 0), 0.55), sd.polygon_points((0, 0), 0.3, up, 6)]), green)
+    cog.location = (-5.6, -0.4, 0.0)
+    paint(build(sd.circle_points((-1.6, 3.6), 0.7), 1.3, taper=0.0, bevel=0.02, free_only=False), yellow)
+    paint(build(sd.box_shape('HEART', (0.9, 2.8), (2.5, 4.4), s), 0.4, bevel=0.03, free_only=False), pink)
+    for ob in bpy.context.view_layer.objects:
+        ob.select_set(False)
+    overlay = ui()[1].spaces.active.overlay
+    overlay.show_axis_x = overlay.show_axis_y = False  # just the floor grid behind them
+    view((0.0, 1.2, 0.9), 12.4, (1.0, 0, 0.0))
+
+
 def shot_mirror():
     """Mirror: the right half of a shield drawn, the left half follows."""
     OVERLAY.hide()
@@ -414,7 +466,7 @@ SHOT_LIST = [("01-draw", shot_draw), ("02-shape-library", shot_library), ("03-wr
              ("04-over-edges", shot_edges),
              ("05-cog", shot_cog), ("06-on-a-face", shot_on_face), ("07-extrude", shot_extrude),
              ("08-typed-length", shot_typed), ("09-results", shot_results),
-             ("10-holes-and-text", shot_holes_text), ("11-mirror", shot_mirror)]
+             ("10-holes-and-text", shot_holes_text), ("11-mirror", shot_mirror), ("12-showcase", shot_showcase)]
 ONLY = os.environ.get("SHAPE_DRAW_SHOTS")  # e.g. "10,11": retake just those
 
 
@@ -438,6 +490,7 @@ def setup_ui():
         bpy.ops.screen.screen_full_area(use_hide_panels=False)
         bpy.ops.wm.tool_set_by_id(name="shape_draw.tool")
     sd._RUNNING[0] = True  # the staged overlay stands in for the tool: no live hover preview too
+    bpy.context.preferences.view.show_tooltips = False  # the real mouse may rest on the toolbar
 
 
 def run():
@@ -466,7 +519,7 @@ def run():
             crop_save(raw, os.path.join(SHOTS, f"{name}.png"), 2.0, 1920)
             # 16:9 copies for extensions.blender.org, which shows previews at that ratio
             crop_save(raw, os.path.join(PREVIEWS, f"{name}.png"), 16 / 9, 1920)
-            if name == "02-shape-library":  # featured images: what the shapes look like built
+            if name == "12-showcase":  # featured images: a bit of everything, built
                 crop_save(raw, os.path.join(HERE, "featured.png"), 16 / 9, 1920)
                 crop_save(raw, os.path.join(HERE, "featured.jpg"), 2.0, 1920, 'JPEG')
             os.remove(raw)
@@ -477,9 +530,8 @@ def run():
     def done():
         OVERLAY.hide()
         bpy.context.scene.shape_draw.mirror = 'OFF'
-        print("SCREENSHOTS_OK")
-        bpy.ops.wm.quit_blender()
-        return None
+        print("SCREENSHOTS_OK", flush=True)
+        os._exit(0)  # quit without writing a session-recovery file over the user's own
 
     steps.append(done)
 

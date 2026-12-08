@@ -38,7 +38,7 @@ Researched November 2026. Fees and rules change, so check each site before you u
 | Upload (zip) | `dist/shape_draw-<version>.zip` from `python make.py build` |
 | Icon | `listing/icon.png` (256 x 256) |
 | Featured image | extensions.blender.org: `listing/featured.png` (16:9) · Superhive: `listing/featured.jpg` (2:1) |
-| Screenshots / gallery | extensions.blender.org previews: `listing/previews_16x9/*.png` (16:9, 1920 x 1080) · Superhive gallery: `listing/screenshots/*.png` (2:1, 1920 x 960; at least five) |
+| Screenshots / gallery | extensions.blender.org previews: `listing/clips/*.mp4` (16:9 videos) and `listing/previews_16x9/*.png` (16:9, 1920 x 1080) · Superhive gallery: `listing/screenshots/*.png` (2:1, 1920 x 960; at least five) |
 | Description | `listing/description.md` |
 | Release notes | that version's section of `CHANGELOG.md` |
 | Website / source | the GitHub repo URL. Also put it in `blender_manifest.toml` as `website` |
@@ -52,7 +52,7 @@ python listing/make_icon.py
 
 The screenshot script opens its own Blender window, takes the shots and closes again.
 
-The README animation (`listing/demo.gif`, about 2.4 MB) is rebuilt with `python listing/make_demo.py` (plain Python with Pillow; it runs Blender itself). Use it on BlenderArtists and Reddit posts too, but not as the extensions.blender.org featured image: GIFs are discouraged there.
+The feature clips in `listing/clips/` (a GIF and a 1080p MP4 for each feature, plus `showreel.mp4` with them all and `showreel-720p.mp4`, small enough for GitHub's video player) are rebuilt with `python listing/make_clips.py` (plain Python with Pillow; it runs Blender itself, which also encodes the videos), or `python listing/make_clips.py text mirror` for just some. The GIFs go in the README; the MP4s stay out of git (too big) and go up as extensions.blender.org previews, which take MP4 video. The tour at the top of the README is `showreel-720p.mp4` uploaded through GitHub's own README editor (drop the file in, copy the `user-attachments` link it adds, cancel the edit), which is what makes GitHub play it in place. Use them on BlenderArtists and Reddit posts too.
 
 ## Release steps
 

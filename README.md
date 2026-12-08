@@ -4,7 +4,11 @@
 
 Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth curves, then pull it up into a solid mesh in one go. Cut holes in it, add more pieces, mirror it as you draw, or spell out text.
 
-![Drawing a bracket with curved edges, pulling it up, bevelling it and cutting a hole in its top](listing/demo.gif)
+![Drawing a bracket with curved edges, pulling it up, bevelling it and cutting a hole in its top](listing/clips/draw.gif)
+
+Every feature in a minute:
+
+https://github.com/user-attachments/assets/f0d6db9b-ff32-4829-ac5a-e9931a37324c
 
 ## Install
 
@@ -43,6 +47,8 @@ Points snap to the corners, edge middles and edges of the face you're drawing on
 | Wheel or + - | sides, points, teeth or petals |
 | Shift+wheel or [ ] | depth, thickness or corner radius |
 
+![Shapes from the library: a cog given more teeth with the wheel, a star with deeper points, a heart, a pyramid tapered to a point, then the rest of the library](listing/clips/shapes.gif)
+
 | While extruding | |
 | --- | --- |
 | Move the mouse | height (snaps to the grid step) |
@@ -57,13 +63,17 @@ Points snap to the corners, edge middles and edges of the face you're drawing on
 
 While pulling a shape up, press **H** to draw another outline on the same surface, by hand or from the Q menu. Inside the shape it cuts a hole, inside a hole it makes a piece again, and beside the shape it adds another piece. Close it and you're back to the height, with every outline going up together (right-click drops the one you're on). Where outlines overlap, the overlap is left open, so a hole drawn over the edge cuts a notch.
 
+![H while pulling up: a round hole, a star inside it, a heart-shaped hole and a cog beside, all going up together](listing/clips/holes.gif)
+
 **Mirror** (M while drawing, or in the tool header) switches between off, left / right and up / down. The line runs through your first click: draw half an outline from the line and click back on it to close, and the other half is mirrored. With a library shape the line runs through its middle, and an outline added with H on one side of the line gets a twin on the other.
+
+![Mirror: half a fox's face drawn from the line and back, the other half following, then an eye that gets its twin](listing/clips/mirror.gif)
 
 ### Text
 
 Pick **Text** from the Q menu, type the words and pick a font in the tool header, then drag a box: the text fills it as big as fits, centred. Letters build like any other outline, holes and all, so text extrudes, wraps onto curved objects, cuts and joins. Text drawn on its own keeps its words in the redo panel, where you can change them.
 
-![A name plate with screw holes and raised text, a cog with a hub in its hole, and words wrapped round a cylinder](listing/previews_16x9/10-holes-and-text.png)
+![Text: words dragged out in a box and pulled up, cut into a block, and wrapped round a mug](listing/clips/text.gif)
 
 ### Materials and UVs
 
@@ -91,7 +101,7 @@ Click a sphere, a cylinder or any other object and the shape wraps onto it like 
 
 In the tool header (and redo panel), **Wrap to Surface** switches this on or off, with a choice of **Wrap** (like a sticker) or **Project** (straight down, like a projector, often better on lumpy organic surfaces). A shape on a single flat face stays a light, flat mesh. **Base Fillet** rounds the foot where a shape meets the surface (or the edge of a hole, for a cut). An outline that crosses itself, or an extrusion that would fold through itself, shows in red before you commit.
 
-![A star being pulled up on a ball, with a wrapped cog, a strip and a rounded hole](listing/previews_16x9/03-wrap-on-a-sphere.png)
+![A star wrapped onto a ball and given more points, then a slot dragged over a cylinder's rim and down its side](listing/clips/wrap.gif)
 
 ![Shapes folded over a cylinder's rim and a box's edge, each standing out from its own face](listing/previews_16x9/04-over-edges.png)
 
@@ -99,7 +109,7 @@ Click a face of another object to start the shape on that face. Then use **Attac
 
 Tool settings (header or N panel): shape and its options (and the words and font for Text), grid step and snapping, snapping to geometry, Lock to Axis, Mirror, Draw on Surfaces, Attach, Surface Material, Wrap to Surface, Base Fillet.
 
-![Shapes from the library: a cog, star, pyramid, heart, slot with a fillet, cone, flower, arrow and a tapered rounded block](listing/previews_16x9/02-shape-library.png)
+![A bit of everything: a name plate with screw holes and raised words, a mug with a word wrapped round it, a star on a ball, a fox's face drawn half and mirrored, a cog with a hub, a cone and a heart](listing/previews_16x9/12-showcase.png)
 
 ## Develop
 
@@ -113,7 +123,7 @@ LICENSE                 GPL-3.0-or-later
 CHANGELOG.md            release notes, one "## <version>" section per release
 make.py                 test / check / build / install
 tests/                  smoke_test.py (plain Python), headless_test.py (Blender --background)
-listing/                store copy, icon, featured image, screenshots, demo.gif (not shipped in the zip)
+listing/                store copy, icon, featured image, screenshots, clips/ (GIFs and videos; not shipped in the zip)
 dist/                   built zips (git-ignored)
 PUBLISHING.md           where it's published and the release steps
 .github/workflows/      CI: ruff + tests on Blender 4.2 and 5.2; tags v* make a GitHub release

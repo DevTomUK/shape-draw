@@ -13,4 +13,4 @@ ignore = ["F722", "F821", "E731", "E402"]
 # test scripts favour short one-liners
 "tests/*" = ["E401", "E501", "E702", "F841", "B905"]
 # frame builders bind each frame's values through default arguments on purpose
-"listing/make_demo.py" = ["B006", "B008"]
+"listing/make_clips.py" = ["B006", "B008"]
