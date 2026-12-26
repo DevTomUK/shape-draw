@@ -17,11 +17,12 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "clips")
 FRAMES = os.path.join(HERE, "_clip_frames")
-ORDER = ["draw", "shapes", "holes", "mirror", "text", "wrap"]
+ORDER = ["draw", "shapes", "holes", "repeat", "hollow", "mirror", "text", "wrap"]
 FPS = 30
 GIF_WIDTH = 960
 
@@ -295,6 +296,30 @@ def capture(names):
                     state(mode=mode, hover=None, q_anchor=a, q_end=end, pts=sd.box_shape(mode, a, end, settings))
             add(fr)
 
+    def repeat_on(mode, points, plane, rings, group, h, path, n=14, hold=6, **kw):
+        """R while pulling up: the copies follow the cursor along `path` (from, to)."""
+        def on():
+            state(stage='EXTRUDE', pts=[dict(q) for q in points], rings_done=[list(r) for r in rings], hover=None,
+                  q_anchor=None, cur_height=h, repeat=mode, rep_group=group, placing=True, **kw)
+            op._rep_measure()
+        for f in range(n + 1):
+            def fr(t=ease(f / n), first=f == 0):
+                if first:
+                    on()
+                xy = lerp(path[0], path[1], t)
+                cursor.update(xy=xy, plane=plane, down=False)
+                if mode == 'ROUND':
+                    state(repeat_centre=xy)
+                else:
+                    mid = op._rep_mid
+                    dx, dy = xy[0] - mid[0], xy[1] - mid[1]
+                    state(repeat_offset=(dx, dy), repeat_row_spacing=op._row_spacing_for(dx, dy))
+            add(fr, hold if f == n else 0)
+
+    def steps(attr, values, hold=6):
+        for v in values:
+            add(lambda v=v: state(**{attr: v}), hold)
+
     # -- the clips -------------------------------------------------------------
     def clip_draw():
         """Click corners, drag curves, pull it up, bevel it, cut a hole in it."""
@@ -430,6 +455,97 @@ def capture(names):
                                             free_only=False), BLUE), 6)
         say("Holes and pieces, all in one shape")
         orbit(at, 9.4, 8.6, rot, (1.05, 0, 0.95), 40)
+
+    def clip_repeat():
+        """R while pulling up: bolt holes round a disc, a honeycomb, petals that merge."""
+        at, rot = (0.0, 0.0, 0.2), (0.78, 0, 0.3)
+        start(at, 7.6, rot, plane=GROUND, mode='CIRCLE')
+        say("Draw a shape, pull it up")
+        disc = radial('CIRCLE', (0.0, 0.0), 2.0, 0.0, GROUND, (-2.6, -2.2))()
+        extrude(disc, GROUND, 0.4, n=10, hold=2)
+        say("Add a hole", "H")
+        back_to_draw('CIRCLE', [disc])
+        hole = radial('CIRCLE', (0.0, -1.4), 0.3, 0.0, GROUND, (1.2, -2.6), n=8, r0=0.1)()
+        extrude(hole, GROUND, 0.4, n=4, h0=0.4, rings=[disc], hold=4)
+        say("Repeat it round a centre", "R")
+        repeat_on('ROUND', hole, GROUND, [disc], (1, None), 0.4, ((0.9, -1.0), (0.0, 0.0)), repeat_count=6)
+        say("More copies", "Wheel")
+        steps("repeat_count", (7, 8, 9, 10))
+        add(lambda: cursor.update(down=True), 3)
+        build_now(lambda: ms.paint(ms.build(disc, 0.4, rings=[hole], bevel=0.03, free_only=False,
+                                            repeat={"mode": 'ROUND', "count": 10, "from": 1, "to": 2}), BLUE), 4)
+        say("A ring of holes, all in one shape")
+        orbit(at, 7.6, 7.0, rot, (0.95, 0, 0.8), 24, hold=10)
+
+        settings.sides = 6
+        at2, rot2 = (1.7, 1.45, 0.1), (0.72, 0, 0.25)
+        start(at2, 8.4, rot2, plane=GROUND, mode='POLYGON')
+        say("Or repeat a shape in a row")
+        hexagon = radial('POLYGON', (0.0, 0.0), 0.5, math.pi / 2, GROUND, (-1.4, -1.0), n=10)()
+        extrude(hexagon, GROUND, 0.3, n=8, hold=2, aside=(0.9, -0.7))
+        say("Press it again for a row", "R")
+        step = math.sqrt(3) * 0.5 + 0.1
+        repeat_on('ROW', hexagon, GROUND, [], (0, None), 0.3, ((0.5, -0.3), (step, 0.0)), repeat_count=4)
+        steps("repeat_count", (5,))
+        say("More rows make a grid", "Shift Wheel")
+        steps("repeat_rows", (2, 3, 4))
+        grid = {"mode": 'ROW', "count": 5, "offset": (step, 0.0), "rows": 4, "row_spacing": step * math.sqrt(3) / 2}
+        build_now(lambda: ms.paint(ms.build(hexagon, 0.3, bevel=0.03, free_only=False,
+                                            repeat={**grid, "row_spacing": step + 0.13}), YELLOW), 8)
+        say("Stagger in the redo panel: a honeycomb")
+
+        def honeycomb():
+            ms.clear_scene()
+            ms.paint(ms.build(hexagon, 0.3, bevel=0.03, free_only=False, repeat={**grid, "stagger": True}), YELLOW)
+        build_now(honeycomb, 8)
+        orbit(at2, 8.4, 7.8, rot2, (0.9, 0, 0.7), 24, hold=10)
+
+        at3, rot3 = (0.0, 0.0, 0.1), (0.72, 0, 0.2)
+        start(at3, 7.2, rot3, plane=GROUND, mode='ELLIPSE')
+        say("One petal")
+        drag_box('ELLIPSE', (-0.25, -0.42), (2.0, 0.42), GROUND, (-1.2, -1.6), n=10)
+        petal = sd.box_shape('ELLIPSE', (-0.25, -0.42), (2.0, 0.42), settings)
+        extrude(petal, GROUND, 0.35, n=8, hold=2, aside=(0.6, -1.4))
+        say("Copies that overlap become one piece", "R")
+        repeat_on('ROUND', petal, GROUND, [], (0, None), 0.35, ((1.0, -1.4), (0.0, 0.0)), repeat_count=6)
+        steps("repeat_count", (7, 8))
+        build_now(lambda: ms.paint(ms.build(petal, 0.35, bevel=0.04, free_only=False,
+                                            repeat={"mode": 'ROUND', "count": 8}), PINK), 6)
+        orbit(at3, 7.2, 6.8, rot3, (0.95, 0, 0.9), 34)
+
+    def clip_hollow():
+        """W while pulling up: a box, a cutter open right through, a tapered cup."""
+        settings.corner_radius = 0.35
+        settings.star_points, settings.star_inner = 5, 0.5
+        at, rot = (0.0, 0.1, 0.35), (0.85, 0, 0.06)
+        start(at, 8.6, rot, plane=GROUND, mode='ROUNDED')
+        say("Draw a box, pull it up")
+        drag_box('ROUNDED', (-3.6, -0.95), (-1.1, 0.95), GROUND, (-4.4, -2.0), n=10)
+        tray = sd.box_shape('ROUNDED', (-3.6, -0.95), (-1.1, 0.95), settings)
+        extrude(tray, GROUND, 1.0, n=12, hold=4, aside=(1.7, -1.2))
+        say("Hollow it out", "W")
+        add(lambda: state(use_wall=True, wall=0.14, floor=0.14), 22)
+        build_now(lambda: ms.paint(ms.build(tray, 1.0, bevel=0.025, free_only=False, wall=0.14, floor=0.14), BLUE), 10)
+        say("Walls as thick as you like, all the way round")
+        wait(20)
+        say("Open at both ends, like a cookie cutter")
+        overlay(plane=GROUND, mode='STAR')
+        star = radial('STAR', (0.45, 0.0), 1.2, math.pi / 2, GROUND, (-0.8, -1.8), n=10)
+        say("Floor at 0: open right through")
+        add(lambda: state(use_wall=True, wall=0.1, floor=0.0))
+        extrude(star, GROUND, 0.7, n=12, hold=10, aside=(1.3, -1.3))
+        build_now(lambda: ms.paint(ms.build(sd.radial_shape('STAR', (0.45, 0.0), 1.2, math.pi / 2, settings), 0.7,
+                                            bevel=0.02, free_only=False, wall=0.1, floor=0.0), YELLOW), 8)
+        say("A circle, hollow and tapered")
+        overlay(plane=GROUND, mode='CIRCLE')
+        cup = radial('CIRCLE', (2.9, 0.0), 0.75, 0.0, GROUND, (1.8, -1.8), n=8)
+        say("Taper it into a cup", "Wheel")
+        add(lambda: state(use_wall=True, wall=0.12, floor=0.15))
+        extrude(cup, GROUND, 1.3, n=12, taper=(1.0, 1.35), hold=8, aside=(1.2, -1.2))
+        build_now(lambda: ms.paint(ms.build(sd.radial_shape('CIRCLE', (2.9, 0.0), 0.75, 0.0, settings), 1.3,
+                                            taper=1.35, bevel=0.025, free_only=False, wall=0.12, floor=0.15), PINK), 6)
+        say("Boxes, cutters, cups, ready to print")
+        orbit(at, 8.6, 8.2, rot, (0.66, 0, 0.5), 40)
 
     def clip_mirror():
         """M: draw half a fox's face, get the other half; an eye gets its twin."""
@@ -570,8 +686,8 @@ def capture(names):
                                             bevel=0.025, free_only=True), GREEN), 8)
         orbit(at2, 6.2, 5.8, rot2, (1.1, 0, -0.35), 30, hold=20)
 
-    makers = {"draw": clip_draw, "shapes": clip_shapes, "holes": clip_holes, "mirror": clip_mirror,
-              "text": clip_text, "wrap": clip_wrap}
+    makers = {"draw": clip_draw, "shapes": clip_shapes, "holes": clip_holes, "repeat": clip_repeat,
+              "hollow": clip_hollow, "mirror": clip_mirror, "text": clip_text, "wrap": clip_wrap}
 
     # -- capture loop ----------------------------------------------------------
     queue = list(names)
@@ -670,7 +786,7 @@ def encode(listing, out, width=1920):
     im.file_format = 'FFMPEG'
     ff = sc.render.ffmpeg
     ff.format, ff.codec = 'MPEG4', 'H264'
-    ff.constant_rate_factor = 'HIGH' if width >= 1920 else 'MEDIUM'
+    ff.constant_rate_factor = 'HIGH' if width >= 1920 else 'LOW'  # the small one has to stay under 10 MB
     ff.ffmpeg_preset = 'GOOD'
     ff.audio_codec = 'NONE'
     sc.render.use_file_extension = False
@@ -758,25 +874,33 @@ def main():
     from make import find_blender
     blender = find_blender()
     names = [n for n in sys.argv[1:] if n in ORDER] or ORDER
-    env = dict(os.environ, SHAPE_DRAW_CLIPS=",".join(names))
-    res = subprocess.run([blender, "--factory-startup", "--window-geometry", "0", "0", "1920", "1080",
-                          "--python", os.path.abspath(__file__)], capture_output=True, text=True,
-                         encoding="utf-8", errors="replace", env=env)
-    out = res.stdout + res.stderr
-    if "FRAMES_OK" not in out:
-        print(out[-4000:])
-        sys.exit("Blender didn't finish capturing the frames")
+    # two Blenders share the capturing; then the GIFs and videos are made a few at a time
+    groups = [g for g in (names[::2], names[1::2]) if g]
+    runs = [subprocess.Popen([blender, "--factory-startup", "--window-geometry", "0", "0", "1920", "1080",
+                              "--python", os.path.abspath(__file__)], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                             env=dict(os.environ, SHAPE_DRAW_CLIPS=",".join(g))) for g in groups]
+    outs = [r.communicate()[0] for r in runs]
+    for out in outs:
+        if "FRAMES_OK" not in out or "Shape Draw overlay error" in out:
+            print(out[-4000:])
+            sys.exit("Blender didn't finish capturing the frames")
     os.makedirs(OUT, exist_ok=True)
-    reel = []
-    for name in names:
+
+    def finish(name):
         make_gif(name)
         listed = video_frames(name)
         make_video(blender, listed, os.path.join(OUT, f"{name}.mp4"))
-        reel += listed
-    if names == ORDER:
-        make_video(blender, reel, os.path.join(OUT, "showreel.mp4"))
-        # a smaller copy for GitHub's own video player, which takes 10 MB on a free account
-        make_video(blender, reel, os.path.join(OUT, "showreel-720p.mp4"), width=1280)
+        return listed
+
+    with ThreadPoolExecutor(3) as pool:
+        reel = [f for listed in pool.map(finish, names) for f in listed]
+        if names == ORDER:
+            # and a smaller copy for GitHub's own video player, which takes 10 MB on a free account
+            jobs = [pool.submit(make_video, blender, reel, os.path.join(OUT, out), width)
+                    for out, width in (("showreel.mp4", 1920), ("showreel-720p.mp4", 1280))]
+            for j in jobs:
+                j.result()
     shutil.rmtree(FRAMES)
 
 

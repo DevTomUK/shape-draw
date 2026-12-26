@@ -73,8 +73,11 @@ def clear_scene():
 
 def build(points, height, origin=(0, 0, 0), normal=(0, 0, 1), xaxis=(1, 0, 0), bevel=0.0,
           free_only=True, attach='OFF', target='', taper=1.0, symmetric=False, wrap=True, fillet=0.0,
-          rings=()):
-    """Run the operator's execute() as the redo panel would. `rings`: holes and other pieces."""
+          rings=(), wall=0.0, floor=0.0, repeat=None):
+    """Run the operator's execute() as the redo panel would. `rings`: holes and other pieces.
+    `repeat`: the repeat_... settings, without the prefix, and mode (ROUND or ROW)."""
+    rep = {"mode": 'OFF', "count": 1, "offset": (1.0, 0.0), "rows": 1, "row_spacing": 1.0, "stagger": False,
+           "centre": (0.0, 0.0), "angle": math.tau, "from": 0, "to": 1 + len(rings), **(repeat or {})}
     f = NS(points=[NS(**p) for p in points], rings=[NS(points=[NS(**p) for p in r]) for r in rings],
            wrap_method='WALK', use_surface_material=False, surface_material='',
            is_text=False, text="", text_font="", text_box=(0.0, 0.0, 0.0, 0.0),
@@ -82,7 +85,10 @@ def build(points, height, origin=(0, 0, 0), normal=(0, 0, 1), xaxis=(1, 0, 0), b
            plane_xaxis=xaxis, height=height, output='MESH', bevel=bevel, bevel_segments=3,
            bevel_free_only=free_only, resolution=24, attach=attach, target=target,
            taper=taper, symmetric=symmetric, wrap=wrap, wrap_detail=40, fillet=fillet, fillet_segments=5,
+           use_wall=wall > 0, wall=wall, floor=floor, repeat=rep.pop("mode"),
+           **{f"repeat_{k}": v for k, v in rep.items()},
            report=lambda lvl, msg: print("REPORT", lvl, msg))
+    f._repeat = lambda n: sd.VIEW3D_OT_shape_draw._repeat(f, n)
     win, area, region = ui()
     with bpy.context.temp_override(window=win, area=area, region=region):
         sd.VIEW3D_OT_shape_draw.execute(f, bpy.context)
@@ -133,6 +139,10 @@ class Overlay:
                         snap_kind=None, cur_taper=1.0, cur_symmetric=False, wrapper=None, smap=None, output='MESH',
                         wrap_anchor=(0.0, 0.0), rings_done=[], q_extra=[], q_text=None, mirror_at=None,
                         mirror_half=None, rings_added=0, text_alone=False,
+                        use_wall=False, wall=0.1, floor=0.1, group_starts=[0], rep_group=None, placing=False,
+                        rep_typed="", repeat='OFF', repeat_count=6, repeat_offset=(1.0, 0.0), repeat_rows=1,
+                        repeat_row_spacing=1.0, repeat_stagger=False, repeat_centre=(0.0, 0.0),
+                        repeat_angle=math.tau, snap_world=None, _rep_cache=None, _rep_quick=False, _rep_moves=[],
                         ex_base=None, ex_normal=None)
         for k, v in {**defaults, **state}.items():
             setattr(s, k, v)

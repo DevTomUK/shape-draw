@@ -10,6 +10,8 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 - **Corners and curves in one outline**: click for a sharp corner, click and drag for a smooth curved point.
 - **A library of 22 shapes** (press Q): rectangles, rounded rectangles, slots, ellipses, triangles, polygons, stars, cogs, flowers, hearts, arrows, crosses, L, T and U profiles and more. The mouse wheel sets the sides, points or teeth while you size them.
 - **Holes and pieces**: press H while pulling a shape up to draw another outline. Inside the shape it cuts a hole, beside the shape it adds another piece, and they all go up together.
+- **Repeat**: press R while pulling a shape up to copy the outline round a centre, in a row or in a grid: bolt holes round a disc, a honeycomb, the petals of a flower. Copies that overlap merge into one piece, and editing the outline changes them all.
+- **Hollow**: press W to leave just the walls, as thick as you like: boxes, cups, sleeves and cookie cutters, ready for 3D printing.
 - **Mirror**: draw half an outline and get the other half mirrored, left / right or up / down.
 - **Text**: type the words, pick a font and drag a box. Letters build like any other shape, so text extrudes, wraps, cuts and joins.
 - **Draw on any surface, flat or curved**: click a face of another object and the shape starts on that face, with the face highlighted and a snap grid on it. On a sphere, a cylinder or a box the shape wraps over it like a sticker, round curves and over edges, with its height out from each face, and snaps to its vertices. Or project it straight down, for lumpy organic surfaces.
@@ -48,6 +50,8 @@ Shape Draw is a pen tool for modelling. Click out the outline you want, drag to 
 | Move the mouse / type a number | height |
 | B / wheel | both ways / taper |
 | H | add a hole or piece |
+| R | repeat, round a centre or in a row |
+| W | hollow |
 | Click / Enter | finish |
 | Right-click | back to drawing |
 

@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/DevTomUK/shape-draw/actions/workflows/ci.yml/badge.svg)](https://github.com/DevTomUK/shape-draw/actions/workflows/ci.yml)
 
-Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth curves, then pull it up into a solid mesh in one go. Cut holes in it, add more pieces, mirror it as you draw, or spell out text.
+Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth curves, then pull it up into a solid mesh in one go. Cut holes in it, add more pieces, repeat them in a ring or a grid, hollow it out, mirror it as you draw, or spell out text.
 
 ![Drawing a bracket with curved edges, pulling it up, bevelling it and cutting a hole in its top](listing/clips/draw.gif)
 
-Every feature in a minute:
+Every feature in under a minute and a half:
 
-https://github.com/user-attachments/assets/f0d6db9b-ff32-4829-ac5a-e9931a37324c
+https://github.com/user-attachments/assets/2968c313-31de-46da-a6b2-63b8c3e36b8c
 
 ## Install
 
@@ -56,14 +56,40 @@ Points snap to the corners, edge middles and edges of the face you're drawing on
 | B | both ways from the drawing |
 | Wheel or [ ] | taper the far end (0% comes to a point: pyramids and cones) |
 | H | draw another outline: a hole inside the shape, another piece beside it |
+| R | repeat the outline round a centre (R again: in a row or grid) |
+| W | hollow it out, with walls of a set thickness |
 | Click / Enter | finish |
 | Right-click | back to drawing |
 
-### Holes, pieces and mirror
+### Holes and pieces
 
 While pulling a shape up, press **H** to draw another outline on the same surface, by hand or from the Q menu. Inside the shape it cuts a hole, inside a hole it makes a piece again, and beside the shape it adds another piece. Close it and you're back to the height, with every outline going up together (right-click drops the one you're on). Where outlines overlap, the overlap is left open, so a hole drawn over the edge cuts a notch.
 
 ![H while pulling up: a round hole, a star inside it, a heart-shaped hole and a cog beside, all going up together](listing/clips/holes.gif)
+
+### Repeat
+
+Press **R** while pulling a shape up to repeat the outline you just drew, then click to finish or right-click to drop the repeat:
+
+| While placing a repeat | |
+| --- | --- |
+| Move the mouse | the centre the copies turn round, or the step to the next one in a row |
+| Wheel, + - or type a number | how many copies (up to 64) |
+| R | switch between round a centre and in a row |
+| Shift+wheel or [ ] | rows, for a grid |
+| Ctrl | turn snapping off |
+
+The centre snaps to the middle of what you drew before, the middle of the face or the shape itself. After **H** only the outlines drawn since are repeated, so a ring of bolt holes is a circle, H, a small circle, R. Copies that overlap or touch merge into one piece. The redo panel has the rest: exact spacing, part of the way round, and **Stagger** for a honeycomb. Edit Outline changes every copy at once.
+
+![Repeat: a ring of holes in a disc, a row of hexagons that becomes a honeycomb, and petals that merge into a flower](listing/clips/repeat.gif)
+
+### Hollow
+
+Press **W** while pulling a shape up (or turn on **Hollow** in the tool header) to leave just its walls: boxes, cups, sleeves, cookie cutters, outlined letters. **Wall** sets how thick they are and **Floor** how thick the closed end is, with 0 leaving it open at both ends. The walls keep the same thickness all the way round, and a cut with it makes a groove.
+
+![Hollow: a box with walls, a star open at both ends like a cookie cutter, and a tapered cup](listing/clips/hollow.gif)
+
+### Mirror
 
 **Mirror** (M while drawing, or in the tool header) switches between off, left / right and up / down. The line runs through your first click: draw half an outline from the line and click back on it to close, and the other half is mirrored. With a library shape the line runs through its middle, and an outline added with H on one side of the line gets a twin on the other.
 
@@ -107,7 +133,7 @@ In the tool header (and redo panel), **Wrap to Surface** switches this on or off
 
 Click a face of another object to start the shape on that face. Then use **Attach** in the redo panel to parent the shape to that object, join it in, or cut it in with a live boolean.
 
-Tool settings (header or N panel): shape and its options (and the words and font for Text), grid step and snapping, snapping to geometry, Lock to Axis, Mirror, Draw on Surfaces, Attach, Surface Material, Wrap to Surface, Base Fillet.
+Tool settings (header or N panel): shape and its options (and the words and font for Text), grid step and snapping, snapping to geometry, Lock to Axis, Mirror, Hollow (with Wall and Floor), Draw on Surfaces, Attach, Surface Material, Wrap to Surface, Base Fillet.
 
 ![A bit of everything: a name plate with screw holes and raised words, a mug with a word wrapped round it, a star on a ball, a fox's face drawn half and mirrored, a cog with a hub, a cone and a heart](listing/previews_16x9/12-showcase.png)
 
