@@ -9,7 +9,7 @@ import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=(), surface_material='', text=None):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=(), surface_material='', text=None, wall=0.0, floor=0.0, repeat=None):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -27,6 +27,14 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     f.taper, f.symmetric = taper, symmetric
     f.wrap, f.wrap_detail, f.fillet, f.fillet_segments = wrap, 32, fillet, 4
     f.wrap_method = method
+    f.use_wall, f.wall, f.floor = wall > 0, wall, floor
+    rp = dict(mode='OFF', count=1, offset=(0, 0), rows=1, row_spacing=0.0, stagger=False, centre=(0, 0),
+              angle=math.tau, start=0, end=0)
+    rp.update(repeat or {})
+    f.repeat, f.repeat_count, f.repeat_offset, f.repeat_rows = rp["mode"], rp["count"], rp["offset"], rp["rows"]
+    f.repeat_row_spacing, f.repeat_stagger, f.repeat_centre = rp["row_spacing"], rp["stagger"], rp["centre"]
+    f.repeat_angle, f.repeat_from, f.repeat_to = rp["angle"], rp["start"], rp["end"]
+    f._repeat = lambda n: op_cls._repeat(f, n)
     f.use_surface_material, f.surface_material = bool(surface_material), surface_material
     f.is_text = text is not None
     f.text, f.text_font, f.text_box = text if text is not None else ("", "", (0, 0, 0, 0))
@@ -852,5 +860,195 @@ ball5 = bpy.context.active_object
 w2 = sd.text_in_box("AB", None, (-1, -0.4), (1, 0.4))
 res, ob = run(w2[0], 0.1, rings=w2[1:], target=ball5.name, origin=(40, 0, 2.0))
 assert volume(ob)[1] and sd.load_outline(ob)["wrap_target"] == ball5.name
+
+# 0.5: wall thickness, open right through (a tube) or with a floor (a cup / box)
+def oriented(ob):
+    """Every edge run one way by one face and the other way by the other: normals all agree."""
+    bm = bmesh.new(); bm.from_mesh(ob.data)
+    ok = all(len(e.link_loops) == 2 and e.link_loops[0].vert != e.link_loops[1].vert for e in bm.edges)
+    bm.free()
+    return ok
+fresh_cube()
+pt = lambda xy: {"co": xy, "h_in": xy, "h_out": xy, "smooth": False}
+box = [pt((0, 0)), pt((2, 0)), pt((2, 1)), pt((0, 1))]
+res, ob = run(box, 1.0, wall=0.1)
+v = volume(ob)
+print("WALL_TUBE", v, len(ob.data.vertices))
+assert oriented(ob)
+assert v[1] and abs(v[0] - (2.0 - 1.8 * 0.8)) < 1e-4
+res, ob = run(box, 1.0, wall=0.1, floor=0.2)
+v = volume(ob)
+print("WALL_CUP", v)
+assert oriented(ob)
+assert v[1] and abs(v[0] - (2.0 - 1.8 * 0.8 * 0.8)) < 1e-4
+assert abs(ob.dimensions.z - 1.0) < 1e-6
+res, ob = run(box, -1.0, wall=0.1, floor=0.2)  # pulled down: still faces out, floor on the surface
+v = volume(ob)
+print("WALL_CUP_DOWN", v)
+assert oriented(ob)
+assert v[1] and abs(v[0] - (2.0 - 1.8 * 0.8 * 0.8)) < 1e-4
+res, ob = run(box, 1.0, wall=0.6, floor=0.2)  # thicker than the shape allows: solid
+assert volume(ob) == (2.0, True)
+res, ob = run(box, 1.0, wall=0.1, floor=1.0)  # floor up to the top: solid
+assert volume(ob) == (2.0, True)
+res, ob = run(box, 1.0, wall=0.1, floor=0.2, symmetric=True)  # both ways: open right through
+v = volume(ob)
+assert v[1] and abs(v[0] - 2 * (2.0 - 1.8 * 0.8)) < 1e-4
+res, ob = run(box, 1.0, wall=0.1, floor=0.2, output='CURVE')  # a curve can't be hollow: a mesh
+assert ob.type == 'MESH' and volume(ob)[1]
+d = sd.load_outline(ob)
+assert d["wall"] == 0.1 and d["floor"] == 0.2 and d["output"] == 'MESH'
+v_cup = volume(ob)[0]
+old = sd.rebuild_from_outline(ob, d)  # Edit Outline builds it the same way
+bpy.data.meshes.remove(old)
+assert abs(volume(ob)[0] - v_cup) < 1e-6
+L = [pt((0, 0)), pt((2, 0)), pt((2, 1)), pt((1, 1)), pt((1, 2)), pt((0, 2))]
+res, ob = run(L, 1.0, wall=0.1, floor=0.1)  # an inside corner: the wall rounds it
+v = volume(ob)
+inner = 2.24 + (0.01 - math.pi * 0.01 / 4)  # inner L, plus the corner the round leaves
+print("WALL_L", v, round(3.0 - inner * 0.9, 4))
+assert oriented(ob)
+assert v[1] and abs(v[0] - (3.0 - inner * 0.9)) < 2e-3
+for kw in (dict(taper=0.6), dict(fillet=0.1), dict(taper=1.4, fillet=0.05), dict(bevel=0.02),
+           dict(bevel=0.02, free_only=True)):
+    res, ob = run(sd.circle_points((0, 0), 1.0), 1.0, wall=0.15, floor=0.2, **kw)
+    v = volume(ob)
+    print("WALL_CIRCLE", kw, v)
+    assert oriented(ob)
+    assert v[1] and 0 < v[0] < math.pi * 1.0 * (1.6 if kw.get("taper", 1) > 1 else 1.0)
+o_words = sd.text_in_box("Ob", None, (0, 0), (3, 1))  # letters with holes in them
+for fl in (0.0, 0.05):
+    res, ob = run(o_words[0], 0.3, rings=o_words[1:], wall=0.03, floor=fl)
+    v = volume(ob)
+    print("WALL_TEXT", fl, v)
+    assert oriented(ob)
+    assert v[1] and v[0] > 0
+washer = [sd.circle_points((0, 0), 1.0), sd.circle_points((0, 0), 0.5)]
+res, ob = run(washer[0], 0.5, rings=washer[1:], wall=0.1, floor=0.1)
+v = volume(ob)
+print("WALL_WASHER", v)
+assert oriented(ob)
+assert v[1] and v[0] > 0
+# hollow round a sphere (wrapped), and a ring groove cut into a cube
+bpy.ops.mesh.primitive_uv_sphere_add(radius=2.0, segments=64, ring_count=32, location=(60, 0, 0))
+ball6 = bpy.context.active_object
+res, ob = run(sd.rect_points((-0.6, -0.4), (0.6, 0.4)), 0.3, target=ball6.name, origin=(60, 0, 2.0),
+              wall=0.08, floor=0.08)
+v = volume(ob)
+print("WALL_WRAPPED", v)
+assert oriented(ob)
+assert v[1] and v[0] > 0
+cube = fresh_cube()
+before = volume(cube)[0]
+res, _ = run(sd.circle_points((0, 0), 0.5), 0.25, attach='CUT', target=cube.name, origin=(0, 0, 1), wall=0.1,
+             floor=0.1)
+groove = before - volume(cube)[0]
+print("WALL_GROOVE", round(groove, 4), round(math.pi * (0.25 - 0.16) * 0.25, 4))
+assert volume(cube)[1] and abs(groove - math.pi * (0.25 - 0.16) * 0.25) < 0.01
+
+# 0.5: repeat, in a row (or a grid) or round a centre; copies that overlap merge
+def pieces(ob):
+    """How many separate pieces the mesh is."""
+    bm = bmesh.new(); bm.from_mesh(ob.data)
+    seen, n = set(), 0
+    for v in bm.verts:
+        if v.index in seen:
+            continue
+        n += 1
+        todo = [v]
+        seen.add(v.index)
+        while todo:
+            for e in todo.pop().link_edges:
+                for u in e.verts:
+                    if u.index not in seen:
+                        seen.add(u.index)
+                        todo.append(u)
+    bm.free()
+    return n
+for o in list(bpy.data.objects):
+    bpy.data.objects.remove(o, do_unlink=True)
+disc, hole = sd.circle_points((0, 0), 2.0), sd.circle_points((1.2, 0), 0.25)
+a_disc, a_hole = shape_area(disc), shape_area(hole)
+bolts = dict(mode='ROUND', count=6, centre=(0, 0), start=1, end=2)  # the hole (added with H) round the disc
+res, ob = run(disc, 0.5, rings=[hole], repeat=bolts)
+v = volume(ob)
+print("REPEAT_BOLTS", v, round((a_disc - 6 * a_hole) * 0.5, 4))
+assert res == {'FINISHED'} and v[1] and oriented(ob)
+assert abs(v[0] - (a_disc - 6 * a_hole) * 0.5) < 2e-3
+d = sd.load_outline(ob)
+assert d["repeat"]["mode"] == 'ROUND' and d["repeat"]["count"] == 6 and (d["repeat"]["from"], d["repeat"]["to"]) == (1, 2)
+assert len(d["holes"]) == 1  # the copies aren't saved, only how to make them
+old = sd.rebuild_from_outline(ob, d)  # Edit Outline makes them again
+bpy.data.meshes.remove(old)
+assert abs(volume(ob)[0] - v[0]) < 1e-6
+res, ob = run(disc, 0.5, rings=[hole], repeat=dict(bolts, angle=math.pi / 2, count=3))  # part way round
+assert abs(volume(ob)[0] - (a_disc - 3 * a_hole) * 0.5) < 2e-3
+res, ob = run(disc, 0.5, rings=[hole], repeat=dict(bolts, count=1))  # just the one
+assert abs(volume(ob)[0] - (a_disc - a_hole) * 0.5) < 2e-3
+sq = sd.rect_points((0, 0), (1, 1))
+res, ob = run(sq, 1.0, repeat=dict(mode='ROW', count=4, offset=(1, 0), end=1))  # side by side: one bar
+v = volume(ob)
+print("REPEAT_ROW_TOUCHING", v, len(ob.data.vertices), pieces(ob))
+assert v == (4.0, True) and pieces(ob) == 1 and oriented(ob)
+assert abs(ob.dimensions.x - 4.0) < 1e-6
+res, ob = run(sq, 1.0, repeat=dict(mode='ROW', count=3, offset=(1.5, 0), rows=2, row_spacing=2.0, end=1))
+assert volume(ob) == (6.0, True) and pieces(ob) == 6
+assert abs(ob.dimensions.x - 4.0) < 1e-6 and abs(ob.dimensions.y - 3.0) < 1e-6
+hexa = sd.polygon_points((0, 0), 0.5, 0.0, 6)
+a_hex = shape_area(hexa)
+res, ob = run(hexa, 0.2, repeat=dict(mode='ROW', count=4, offset=(1.2, 0), rows=3, row_spacing=1.0, stagger=True,
+                                     end=1))  # a honeycomb
+v = volume(ob)
+print("REPEAT_HONEYCOMB", v, pieces(ob))
+assert v[1] and pieces(ob) == 12 and abs(v[0] - 12 * a_hex * 0.2) < 1e-4
+assert abs(ob.dimensions.x - (3.5 * 1.2 + 1.0)) < 1e-4
+petal = sd.ellipse_points((1.0, 0), 1.0, 0.35)
+a_petal = shape_area(petal)
+res, ob = run(petal, 0.3, repeat=dict(mode='ROUND', count=6, centre=(0.1, 0), end=1))  # a flower: overlapping
+v = volume(ob)
+print("REPEAT_FLOWER", v, pieces(ob), round(6 * a_petal * 0.3, 4))
+assert v[1] and oriented(ob) and pieces(ob) == 1 and 0 < v[0] < 6 * a_petal * 0.3 - 0.01
+res, ob = run(petal, 0.3, repeat=dict(mode='ROUND', count=6, centre=(0.1, 0), end=1), wall=0.05, floor=0.05)
+v2 = volume(ob)
+print("REPEAT_FLOWER_HOLLOW", v2)
+assert v2[1] and oriented(ob) and 0 < v2[0] < v[0]
+res, ob = run(petal, 0.3, repeat=dict(mode='ROUND', count=6, centre=(0.1, 0), end=1), output='CURVE')
+assert ob.type == 'MESH' and abs(volume(ob)[0] - v[0]) < 1e-6  # a curve can't merge copies: a mesh
+o_words = sd.text_in_box("O", None, (0, 0), (0.6, 1))
+res, ob = run(o_words[0], 0.2, rings=o_words[1:], text=("O", "", (0, 0, 0.6, 1)))
+v_o = volume(ob)[0]
+res, ob = run(o_words[0], 0.2, rings=o_words[1:], text=("O", "", (0, 0, 0.6, 1)),
+              repeat=dict(mode='ROW', count=3, offset=(1.0, 0), start=0, end=0))  # holes in the letters kept
+assert volume(ob)[1] and abs(volume(ob)[0] - 3 * v_o) < 3e-4 and pieces(ob) == 3
+res, ob = run(o_words[0], 0.2, rings=o_words[1:], text=("OO", "", (0, 0, 0.6, 1)),
+              repeat=dict(mode='ROW', count=2, offset=(0, 1.5), start=0, end=2))  # new words: all of them repeat
+assert pieces(ob) == 4
+# a ring of holes cut into a cube's top
+cube = fresh_cube()
+before = volume(cube)[0]
+small = sd.circle_points((0.6, 0), 0.15)
+res, _ = run(small, 0.3, attach='CUT', target=cube.name, origin=(0, 0, 1),
+             repeat=dict(mode='ROUND', count=5, centre=(0, 0), end=1))
+cut = before - volume(cube)[0]
+print("REPEAT_CUT", round(cut, 4), round(5 * shape_area(small) * 0.3, 4))
+assert volume(cube)[1] and abs(cut - 5 * shape_area(small) * 0.3) < 2e-3
+# a plate with a 12 x 12 grid of holes: every hole found inside the one big outline
+plate, pin = sd.rect_points((0, 0), (13, 13)), sd.circle_points((1, 1), 0.3)
+res, ob = run(plate, 0.2, rings=[pin], repeat=dict(mode='ROW', count=12, offset=(1, 0), rows=12, row_spacing=1.0,
+                                                   start=1, end=2))
+v = volume(ob)
+print("REPEAT_PLATE", v, pieces(ob), round((169 - 144 * shape_area(pin)) * 0.2, 4))
+assert v[1] and oriented(ob) and pieces(ob) == 1 and abs(v[0] - (169 - 144 * shape_area(pin)) * 0.2) < 2e-3
+holes = sd.repeat_rings([sd.dedupe_ring(sd.sample_outline(pin, 12))[::-1]],
+                        sd.repeat_settings(dict(mode='ROW', count=12, offset=(1, 0), rows=12, row_spacing=1.0,
+                                                **{"from": 0, "to": 1})))
+polys = [[s[0] for s in sd.sample_outline(plate, 12)]] + [[s[0] for s in r] for r in holes]
+assert sd.ring_depths(polys) == [0] + [1] * 144
+assert sorted(len(g) for g in sd._piece_groups(polys)) == [145]
+# an outline deleted in Edit Outline moves the run of copied outlines with it
+rp = sd.repeat_settings(dict(mode='ROW', count=2, offset=(1, 0), **{"from": 1, "to": 3}))
+assert sd.repeat_after_delete(rp, 0)[("from")] == 0 and sd.repeat_after_delete(rp, 0)["to"] == 2
+assert sd.repeat_after_delete(rp, 2)["from"] == 1 and sd.repeat_after_delete(rp, 2)["to"] == 2
+assert sd.repeat_after_delete(rp, 3) == rp
 
 print("ALL_OK")

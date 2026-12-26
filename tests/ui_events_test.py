@@ -543,6 +543,147 @@ def taper_check():
     check("taper: the next shape starts straight again", True, (tp.taper, tp.symmetric))
 
 
+def wall_step():
+    """Rectangle, W (hollow) while pulling it up, height 1: a box with walls and a floor."""
+    bpy.context.scene.shape_draw.mode = 'RECT'
+    a = px(4.5, -3.5)
+    move(a)
+    drag(a, px(6.5, -2))
+    key('W', a)
+    type_text("1", a)
+    key('RET', a)
+
+
+def wall_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    tp = tool_props()
+    check("wall: W hollows the shape, with the tool's wall and floor", d is not None
+          and abs(d["wall"] - tp.wall) < 1e-6 and abs(d["floor"] - tp.floor) < 1e-6, d and (d["wall"], d["floor"]))
+    w, f = tp.wall, tp.floor
+    expect = round(3.0 - (2 - 2 * w) * (1.5 - 2 * w) * (1 - f), 3)
+    check("wall: a box 2 x 1.5 x 1, hollow with a floor", ob is not None and dims(ob) == [2.0, 1.5, 1.0]
+          and abs(volume(ob) - expect) < 2e-3, ob and (dims(ob), volume(ob), expect))
+    check("wall: W leaves the tool's own setting alone", not tp.use_wall, tp.use_wall)
+
+
+def forget(ob):
+    """Take a checked shape away again, so the next test can draw in the same spot."""
+    if ob is not None:
+        bpy.data.objects.remove(ob, do_unlink=True)
+        win, area, region = ui()
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.ed.undo_push(message="UI test: clear")  # so a redo later doesn't bring it back
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def repeat_round_step():
+    """A disc, H, a small hole in it, then R: the hole repeated round the disc's middle (the
+    mouse snaps to it), 6 typed, click, height."""
+    s = bpy.context.scene.shape_draw
+    s.mode = 'CIRCLE'
+    c, h = px(1.5, -3.25), px(1.5, -2.75)
+    move(c)
+    click(c)
+    move(px(2, -3.25))
+    type_text(".75", c)
+    key('RET', c)
+    key('H', c)
+    move(h)
+    click(h)
+    move(px(1.75, -2.75))
+    type_text(".15", h)
+    key('RET', h)
+    key('R', h)
+    move(px(1.53, -3.22))
+    type_text("6", c)
+    click(c)
+    type_text(".25", c)
+    key('RET', c)
+
+
+def repeat_round_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    rp = d and d["repeat"]
+    check("repeat: R repeats the hole (only) round the disc's middle", rp is not None and rp["mode"] == 'ROUND'
+          and rp["count"] == 6 and (rp["from"], rp["to"]) == (1, 2)
+          and math.dist(rp["centre"], (0.0, 0.0)) < 1e-4, rp)
+    want = (math.pi * 0.75 ** 2 - 6 * math.pi * 0.15 ** 2) * 0.25
+    v = volume(ob) if ob else 0.0
+    check("repeat: a disc with 6 holes round it", len(new) == 1 and abs(v - want) < want * 0.02, (v, want))
+    check("repeat: no modal left", not modal_ops(), modal_ops())
+    forget(ob)
+
+
+def repeat_row_step():
+    """A square, R twice (in a row), the mouse a step along, Shift+wheel (2 rows), 3 typed, click."""
+    bpy.context.scene.shape_draw.mode = 'RECT'
+    a = px(0.5, -4)
+    move(a)
+    drag(a, px(1, -3.5))
+    key('R', a)
+    key('R', a)
+    move(px(1.4, -3.7))
+    move(px(1.5, -3.75))
+    wheel(True, px(1.5, -3.75), shift=True)
+    type_text("3", px(1.5, -3.75))
+    click(px(1.5, -3.75))
+    type_text(".5", a)
+    key('RET', a)
+
+
+def repeat_row_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    rp = d and d["repeat"]
+    check("repeat: in a row, 3 a step of 0.75 apart, 2 rows the same gap apart", rp is not None
+          and rp["mode"] == 'ROW' and rp["count"] == 3 and rp["rows"] == 2
+          and math.dist(rp["offset"], (0.75, 0.0)) < 1e-6 and abs(rp["row_spacing"] - 0.75) < 1e-6, rp)
+    check("repeat: a grid of 6 squares, 2 x 1.25 x 0.5", ob is not None and dims(ob) == [2.0, 1.25, 0.5]
+          and abs(volume(ob) - 0.75) < 1e-4, ob and (dims(ob), volume(ob)))
+    forget(ob)
+
+
+def repeat_off_step():
+    """R then RMB: no repeat after all, still pulling the square up."""
+    a = px(0.5, -4)
+    move(a)
+    drag(a, px(1, -3.5))
+    key('R', a)
+    key('RIGHTMOUSE', a)
+    type_text(".5", a)
+    key('RET', a)
+
+
+def repeat_off_check():
+    new = new_objects()
+    ob = new[0] if new else None
+    d = sd.load_outline(ob) if ob else None
+    check("repeat: RMB while placing it drops the repeat, not the shape", len(new) == 1 and d is not None
+          and d["repeat"] is None and dims(ob) == [0.5, 0.5, 0.5], d and (d["repeat"], dims(ob)))
+    state["plain"] = ob.name if ob else ""
+    ops = bpy.context.window_manager.operators
+    op = ops[-1] if len(ops) else None
+    if op is not None and op.bl_idname == "VIEW3D_OT_shape_draw":  # Repeat turned on in the redo panel
+        op.repeat, op.repeat_count = 'ROW', 3
+        win, area, region = ui()
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.ed.undo_redo()
+
+
+def repeat_redo_check():
+    obs = [o for o in bpy.data.objects if sd.load_outline(o) and sd.load_outline(o)["repeat"]]
+    ob = obs[0] if len(obs) == 1 else None
+    check("repeat: turned on in the redo panel, 3 in a row half their size apart", ob is not None
+          and dims(ob) == [2.0, 0.5, 0.5] and abs(volume(ob) - 0.375) < 1e-4,
+          (len(obs), ob and (dims(ob), volume(ob))))
+    forget(ob)
+
+
 def snap_setup():
     bpy.ops.mesh.primitive_cube_add(size=2, location=(11, -1, 1))  # top corners at x 10..12, y -2..0, z 2
     bpy.context.active_object.name = "SnapCube"
@@ -1041,7 +1182,8 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          circle_typed, circle_check, make_block, parent_check, cut_check, join_check, curve_check,
          edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check,
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
-         switch_check, taper_step, taper_check, snap_setup, snap_hover_check, snap_check, fillet_step,
+         switch_check, taper_step, taper_check, wall_step, wall_check, repeat_round_step, repeat_round_check,
+         repeat_row_step, repeat_row_check, repeat_off_step, repeat_off_check, repeat_redo_check, snap_setup, snap_hover_check, snap_check, fillet_step,
          fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
          fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, mat_draw, mat_check, mirror_key, mirror_key_check,
          mirror_draw, mirror_check, mirror_rect, mirror_rect_check,

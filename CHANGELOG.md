@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0
+
+- Hollow (W while pulling a shape up, or in the tool header and redo panel): hollows the shape
+  out, leaving walls of a set thickness, for boxes, cups, sleeves and outlined letters. Floor sets
+  how thick the closed end on the drawing surface is; 0 leaves it open at both ends. The walls
+  keep the same thickness all round: inside corners are rounded, letters keep their holes, and a
+  wall too thick for the shape leaves it solid. Works with taper, Base Fillet, bevel, wrapping,
+  holes and Edit Outline; a cut with it makes a groove. A hollow shape is always a mesh.
+- Repeat (R while pulling a shape up, or in the redo panel): copies the outline you just drew,
+  round a centre or in a row. Round: move the mouse to set the centre (it snaps to the middle of
+  the outlines drawn before, the face or the shape itself, then to face corners and the grid), and
+  the copies spread evenly all the way round, or over a set angle. Press R again for a row: move
+  the mouse to set the step, Shift+wheel for more rows, with a stagger for a honeycomb. The wheel
+  or typed digits set how many, up to 64 (a grid of up to 64 x 64). Copies that overlap or touch
+  merge into one piece. After H it copies the outlines drawn since, so a ring of bolt holes round
+  a disc is a circle, H, a small circle, R. Works with hollow, taper, holes, text, cuts and joins,
+  and Edit Outline remakes the copies. A repeated shape is always a mesh.
+- Faster building of shapes with lots of holes or pieces (a plate with hundreds of holes).
+
 ## 0.4.0
 
 - Holes and separate pieces. Press H while pulling a shape up to draw another outline on the same

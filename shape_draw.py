@@ -47,7 +47,7 @@ Edit Outline (E over a shape with the tool active, the tool header, or the Objec
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -950,6 +950,22 @@ def point_in_poly(p, poly):
     return inside
 
 
+def points_in_poly(pts, poly):
+    """point_in_poly for many points at once: with numpy for long rings (the outline of a
+    grid of copies merged into one), else one by one."""
+    if np is None or len(pts) * len(poly) < 4096:
+        return [point_in_poly(p, poly) for p in pts]
+    a = np.asarray(poly, dtype=np.float64)
+    b = np.roll(a, -1, axis=0)
+    x1, y1, x2, y2 = a[:, 0], a[:, 1], b[:, 0], b[:, 1]
+    out = []
+    with np.errstate(divide='ignore', invalid='ignore'):  # flat edges: never crossed, as above
+        for x, y in pts:
+            hit = ((y1 > y) != (y2 > y)) & (x < (x2 - x1) * (y - y1) / (y2 - y1) + x1)
+            out.append(bool(np.count_nonzero(hit) % 2))
+    return out
+
+
 def _dist_to_ring(p, poly):
     best = float("inf")
     n = len(poly)
@@ -1019,12 +1035,69 @@ def fill_points_rings(polys, spacing):
     return pts
 
 
+def _boxes_meet(a, b):
+    return a[0] <= b[1] and b[0] <= a[1] and a[2] <= b[3] and b[2] <= a[3]
+
+
+class _BoxGrid:
+    """Boxes (x0, x1, y0, y1) filed by the grid cells they cover, to find the few that may
+    hold a point, or overlap each other, without testing every one against every other
+    (a grid of a thousand copies, or a plate with a thousand holes)."""
+
+    def __init__(self, boxes, cell=None):
+        self.boxes = boxes
+        if cell is None:  # about the size of a typical box
+            sizes = sorted(max(b[1] - b[0], b[3] - b[2]) for b in boxes) or [1.0]
+            cell = sizes[len(sizes) // 2]
+        self.cell = max(cell, 1e-9)
+        self.cells, self.big = {}, []
+        for i, b in enumerate(boxes):
+            xs, ys = self._span(b)
+            if len(xs) * len(ys) > 64:  # one round lots of others: a candidate for every point
+                self.big.append(i)
+                continue
+            for gx in xs:
+                for gy in ys:
+                    self.cells.setdefault((gx, gy), []).append(i)
+
+    def _span(self, b):
+        c = self.cell
+        return range(math.floor(b[0] / c), math.floor(b[1] / c) + 1), range(math.floor(b[2] / c),
+                                                                             math.floor(b[3] / c) + 1)
+
+    def at(self, x, y):
+        """The boxes that may hold point (x, y)."""
+        got = self.cells.get((math.floor(x / self.cell), math.floor(y / self.cell)), ())
+        return [*got, *self.big] if self.big else got
+
+    def pairs(self):
+        """Pairs of boxes that overlap or touch (some more than once)."""
+        b = self.boxes
+        for members in self.cells.values():
+            for k, i in enumerate(members):
+                for j in members[k + 1:]:
+                    if _boxes_meet(b[i], b[j]):
+                        yield i, j
+        for i in self.big:
+            for j in range(len(b)):
+                if j != i and _boxes_meet(b[i], b[j]):
+                    yield i, j
+
+
 def ring_depths(polys):
     """How many of the other rings each ring sits inside (even: a solid piece, odd: a hole)."""
-    out = []
+    boxes = [_bbox(p) for p in polys]
+    grid = _BoxGrid(boxes)
+    probes = {}  # ring: the rings whose first point is inside its box
     for i, p in enumerate(polys):
-        probe = p[0]
-        out.append(sum(1 for j, q in enumerate(polys) if j != i and point_in_poly(probe, q)))
+        x, y = p[0]
+        for j in grid.at(x, y):
+            if j != i and boxes[j][0] <= x <= boxes[j][1] and boxes[j][2] <= y <= boxes[j][3]:
+                probes.setdefault(j, []).append(i)
+    out = [0] * len(polys)
+    for j, which in probes.items():
+        for i, hit in zip(which, points_in_poly([polys[i][0] for i in which], polys[j]), strict=True):
+            out[i] += hit
     return out
 
 
@@ -1072,12 +1145,19 @@ def _piece_groups(polys):
     areas = [signed_area(p) for p in polys]
     pieces = [i for i, a in enumerate(areas) if a > 0]
     groups = {i: [i] for i in pieces}
+    grid = _BoxGrid([_bbox(polys[j]) for j in pieces])
+    probes = {}  # piece: the holes that may be in it
     for i, a in enumerate(areas):
-        if a > 0:
-            continue
-        around = [j for j in pieces if point_in_poly(polys[i][0], polys[j])]
-        if around:
-            groups[min(around, key=lambda j: areas[j])].append(i)
+        if a <= 0:
+            for k in grid.at(*polys[i][0]):
+                probes.setdefault(pieces[k], []).append(i)
+    around = {}
+    for j, which in probes.items():
+        for i, hit in zip(which, points_in_poly([polys[i][0] for i in which], polys[j]), strict=True):
+            if hit:
+                around.setdefault(i, []).append(j)
+    for i, js in around.items():
+        groups[min(js, key=lambda j: areas[j])].append(i)
     return list(groups.values())
 
 
@@ -1147,8 +1227,27 @@ def cut_overshoot(height, spacing):
     return max(1e-3, abs(height) * 0.05, spacing * 2)
 
 
+def wall_rings(rings, wall, floor, height, symmetric):
+    """Wall thickness: (more rings, pocket rings). Each ring moved `wall` into the solid
+    (wound the other way round, so the walls' solid is on their left). With no floor (or
+    both ways) they're more rings, holes all the way through: a tube. With a floor they're
+    a pocket from the far end down to `floor` above the drawing: a cup or a box. Nothing
+    when the wall is thicker than the shape allows, or the floor is up to the far end."""
+    if wall <= 0:
+        return [], []
+    inner = [r[::-1] for r in erode_rings(rings, wall)]
+    if not inner:
+        return [], []
+    if floor <= 1e-9 or symmetric or abs(height) < 1e-6:
+        return inner, []
+    if floor >= abs(height) - 1e-6:
+        return [], []
+    return [], inner
+
+
 def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetric=False,
-               fillet=0.0, fillet_segments=4, spacing=0.0, overshoot=0.0, sink=False, holes=()):
+               fillet=0.0, fillet_segments=4, spacing=0.0, overshoot=0.0, sink=False, holes=(),
+               wall=0.0, floor=0.0):
     """samples: deduped [(xy, is_control, smooth)], already shifted to the origin; holes:
     more rings like it. A ring inside another is a hole, one outside is a separate piece
     (even-odd, like a font), so text and washers come out as one mesh.
@@ -1168,11 +1267,16 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
     far apart (and splits long edges), so the shape can be wrapped onto a surface.
     The mesh gets a UV map in real-world scale: caps laid out flat as drawn (so a
     wrapped shape's texture isn't stretched), walls unrolled into strips beside them.
+    wall > 0 hollows it out, leaving walls that thick (see wall_rings): open at both ends,
+    or with a floor `floor` thick on the drawing surface.
     """
     rings_s = resolve_rings(orient_rings([list(samples)] + [list(h) for h in holes]))
-    rings_s = [resample_ring(r, spacing) for r in rings_s]
+    more, pocket = wall_rings(rings_s, wall, 0.0 if overshoot > 0 else floor, height, symmetric)
+    rings_s = [resample_ring(r, spacing) for r in rings_s + more]
+    pocket = [resample_ring(r, spacing) for r in pocket]
     polys = [[s[0] for s in r] for r in rings_s]
-    single = len(rings_s) == 1
+    ppolys = [[s[0] for s in r] for r in pocket]
+    single = len(rings_s) == 1 and not pocket
     bendy = spacing > 0  # caps shade smooth, their rims stay crisp
     bm = bmesh.new()
     if abs(height) < 1e-6:
@@ -1190,7 +1294,7 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
             z0, sc0, off0 = steps[0]
             steps.append((z0 - math.copysign(overshoot, height), sc0, off0))
         steps = sorted(steps, key=lambda r: r[0])
-        uv = UVLayout(bm, polys, steps[0][0], steps[-1][0])
+        uv = UVLayout(bm, polys + ppolys, steps[0][0], steps[-1][0])
         miters = [ring_miters(poly) for poly in polys]
         levels, coords = [], []  # per step: a list (one per ring) of BMVerts, or a single apex vert
         for z, sc, off in steps:
@@ -1203,18 +1307,37 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
                   for poly, mit in zip(polys, miters, strict=True)]
             levels.append([[bm.verts.new((x, y, z)) for x, y in ring] for ring in xy])
             coords.append(xy)
+        p_levels = []  # the pocket's rings: (scale, xy, BMVerts) at its floor and at the far end, lowest first
+        for z in sorted((math.copysign(floor, height), height)) if pocket else ():
+            sc = max(1.0 + (taper - 1.0) * z / height, 1e-3)
+            xy = [[(x * sc, y * sc) for x, y in poly] for poly in ppolys]
+            p_levels.append((sc, xy, [[bm.verts.new((x, y, z)) for x, y in ring] for ring in xy]))
+        far = len(levels) - 1 if height > 0 else 0
         for k, lv in enumerate(levels):
             if isinstance(lv, list) and k in (0, len(levels) - 1):
-                faces = _cap(bm, lv, coords[k], steps[k][0], spacing * max(steps[k][1], 0.05), k > 0)
+                cap_rings, cap_xy = lv, coords[k]
+                if p_levels and k == far:  # the far end, open into the pocket
+                    p_far = p_levels[1 if height > 0 else 0]
+                    cap_rings, cap_xy = lv + p_far[2], coords[k] + p_far[1]
+                faces = _cap(bm, cap_rings, cap_xy, steps[k][0], spacing * max(steps[k][1], 0.05), k > 0)
                 for f in faces:
                     f.smooth = bendy
                 uv.cap(faces, top=k > 0)
                 if bendy:  # smooth caps: keep their rims sharp
-                    for ring in lv:
+                    for ring in cap_rings:
                         for i in range(len(ring)):
                             e = bm.edges.get((ring[i], ring[(i + 1) % len(ring)]))
                             if e is not None:
                                 e.smooth = False
+        if p_levels:  # the pocket's floor, facing the far end
+            sc, xy, ring_v = p_levels[0 if height > 0 else 1]
+            zf = math.copysign(floor, height)
+            # wound round the pocket again (as a solid's are) for _cap: one plain ring is taken as it comes
+            faces = _cap(bm, [r[::-1] for r in ring_v], [p[::-1] for p in xy], zf, spacing * max(sc, 0.05),
+                         height > 0)
+            for f in faces:
+                f.smooth = bendy
+            uv.cap(faces, top=height > 0)
         weight = bm.edges.layers.float.new("bevel_weight_edge") if free_edges_only else None
         for r, samples_r in enumerate(rings_s):
             n = len(samples_r)
@@ -1268,6 +1391,33 @@ def build_mesh(name, samples, height, free_edges_only=False, taper=1.0, symmetri
                     for i in range(n):
                         e = bm.edges.get((lo[i], hi[i]))
                         if e is not None and corner[i]:
+                            e[weight] = 1.0
+        for r, samples_r in enumerate(pocket if p_levels else ()):  # the pocket's walls
+            n = len(samples_r)
+            curved = [not (samples_r[i][1] and samples_r[(i + 1) % n][1]) for i in range(n)]
+            lo, hi = p_levels[0][2][r], p_levels[1][2][r]
+            for i in range(n):
+                j = (i + 1) % n
+                side = bm.faces.new((lo[i], lo[j], hi[j], hi[i]))
+                side.smooth = curved[i]
+                uv.wall(len(rings_s) + r, i, side, 'QUAD')
+            for i in range(n):
+                e = bm.edges.get((lo[i], hi[i]))
+                corner = samples_r[i][1] and not samples_r[i][2]
+                if e is not None and corner:
+                    if curved[i] and curved[i - 1]:
+                        e.smooth = False
+                    if weight is not None:
+                        e[weight] = 1.0
+            e = bm.edges.get((lo[0], hi[0]))
+            if e is not None:
+                e.seam = True
+            for ring in (lo, hi):  # rims: seams round them (and bevelled, if only free edges are)
+                for i in range(n):
+                    e = bm.edges.get((ring[i], ring[(i + 1) % n]))
+                    if e is not None:
+                        e.seam = True
+                        if weight is not None:
                             e[weight] = 1.0
         for k in (0, len(levels) - 1):  # UV seams: round each cap...
             lv = levels[k]
@@ -1854,6 +2004,32 @@ def _edge_key(a, b):
     return (a, b) if a < b else (b, a)
 
 
+def _cdt_rings(rings, eps):
+    """Every triangle between the rings' points, the rings' edges among them (where they
+    cross, split there): (samples one after another, their points, ring of each edge, the
+    triangulation), or None if it can't be made."""
+    flat = [s for r in rings for s in r]
+    pts = [s[0] for s in flat]
+    edges, edge_ring, at = [], [], 0
+    for i, r in enumerate(rings):
+        edges += [(at + k, at + (k + 1) % len(r)) for k in range(len(r))]
+        edge_ring += [i] * len(r)
+        at += len(r)
+    try:
+        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], edges, [], 0, eps)
+    except Exception:
+        return None
+    return flat, pts, edges, edge_ring, out
+
+
+def _faces_by_edge(faces):
+    by_edge = {}
+    for f, tri in enumerate(faces):
+        for k in range(len(tri)):
+            by_edge.setdefault(_edge_key(tri[k], tri[(k + 1) % len(tri)]), []).append(f)
+    return by_edge
+
+
 def resolve_rings(rings, eps=1e-9):
     """Rings of samples [(xy, is_control, smooth)] that cross or touch (a hole drawn over the
     edge, pieces that overlap, an outline that crosses itself) traced again as the outlines
@@ -1862,28 +2038,16 @@ def resolve_rings(rings, eps=1e-9):
     and the part outside is solid. Where outlines only touch at a point, each side is
     pulled back a hair there so the mesh stays closed. Rings that don't meet come back as
     they are."""
-    flat = [s for r in rings for s in r]
-    pts = [s[0] for s in flat]
-    edges, edge_ring, at = [], [], 0
-    for i, r in enumerate(rings):
-        edges += [(at + k, at + (k + 1) % len(r)) for k in range(len(r))]
-        edge_ring += [i] * len(r)
-        at += len(r)
-    try:  # every triangle between the points, the outlines' edges among them
-        out = geometry.delaunay_2d_cdt([Vector(p) for p in pts], edges, [], 0, eps)
-    except Exception:
+    got = _cdt_rings(rings, eps)
+    if got is None:
         return rings
-    o_verts, o_edges, o_faces, o_vorig, o_eorig = out[:5]
+    flat, pts, edges, edge_ring, out = got
+    o_verts, o_edges, o_faces, _o_vorig, o_eorig = out[:5]
     if (len(o_verts) == len(pts) and all(len(e) <= 1 for e in o_eorig)
             and sum(1 for e in o_eorig if e) == len(edges)):
         return rings  # nothing crosses, touches or overlaps
-    co = [(v[0], v[1]) for v in o_verts]
     flip = {_edge_key(a, b) for (a, b), orig in zip(o_edges, o_eorig, strict=True) if len(orig) % 2}
-    from_ring = {_edge_key(a, b): edge_ring[orig[0]] for (a, b), orig in zip(o_edges, o_eorig, strict=True) if orig}
-    by_edge = {}
-    for f, tri in enumerate(o_faces):
-        for k in range(len(tri)):
-            by_edge.setdefault(_edge_key(tri[k], tri[(k + 1) % len(tri)]), []).append(f)
+    by_edge = _faces_by_edge(o_faces)
     # solid or open, triangle by triangle: outside is open, and every outline edge crossed
     # swaps it over
     solid = [None] * len(o_faces)
@@ -1901,7 +2065,57 @@ def resolve_rings(rings, eps=1e-9):
                 if solid[g] is None:
                     solid[g] = solid[f] != (e in flip)
                     todo.append(g)
-    # the solid's border, each edge run with the solid on its left
+    return _trace_solid(flat, pts, edge_ring, out, solid, by_edge) or rings
+
+
+def region_rings(rings, inside, eps=1e-9):
+    """The outlines of a region the rings' edges mark out: the rings split the plane into
+    cells, and `inside(xy)` says, for a point in each cell, whether that cell is in. Wound
+    with the region on their left; [] if no cell is."""
+    rings = [r for r in rings if len(r) >= 3]
+    got = _cdt_rings(rings, eps) if rings else None
+    if got is None:
+        return []
+    flat, pts, _edges, edge_ring, out = got
+    o_verts, o_edges, o_faces = out[:3]
+    border = {_edge_key(a, b) for (a, b), orig in zip(o_edges, out[4], strict=True) if orig}
+    by_edge = _faces_by_edge(o_faces)
+    co = [(v[0], v[1]) for v in o_verts]
+
+    def area(f):
+        a, b, c = (co[i] for i in o_faces[f][:3])
+        return abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]))
+
+    cell = [-1] * len(o_faces)
+    keep = []
+    for f0 in range(len(o_faces)):
+        if cell[f0] >= 0:
+            continue
+        c, members, todo = len(keep), [f0], [f0]
+        cell[f0] = c
+        while todo:
+            tri = o_faces[todo.pop()]
+            for k in range(len(tri)):
+                e = _edge_key(tri[k], tri[(k + 1) % len(tri)])
+                if e in border:
+                    continue
+                for g in by_edge[e]:
+                    if cell[g] < 0:
+                        cell[g] = c
+                        members.append(g)
+                        todo.append(g)
+        big = max(members, key=area)  # tested at its biggest triangle's middle: well clear of its edges
+        x, y = (sum(co[i][j] for i in o_faces[big][:3]) / 3 for j in (0, 1))
+        keep.append(bool(inside((x, y))))
+    return _trace_solid(flat, pts, edge_ring, out, [keep[c] for c in cell], by_edge)
+
+
+def _trace_solid(flat, pts, edge_ring, out, solid, by_edge):
+    """The border of the triangles marked solid, as rings of samples wound with the solid
+    on their left ([] if there are none)."""
+    o_verts, o_edges, o_faces, o_vorig, o_eorig = out[:5]
+    co = [(v[0], v[1]) for v in o_verts]
+    from_ring = {_edge_key(a, b): edge_ring[orig[0]] for (a, b), orig in zip(o_edges, o_eorig, strict=True) if orig}
     nxt = {}
     for f, tri in enumerate(o_faces):
         if not solid[f] or len(tri) != 3:
@@ -1938,7 +2152,7 @@ def resolve_rings(rings, eps=1e-9):
             if len(loop) >= 3:
                 loops.append(loop)
     if not loops:
-        return rings
+        return []
     seen = {}
     for loop in loops:
         for _u, w in loop:
@@ -1961,6 +2175,230 @@ def resolve_rings(rings, eps=1e-9):
                 ring.append((xy, True, False))
         result.append(ring)
     return result
+
+
+ARC_STEP = math.radians(10.0)  # how finely a wall rounds an inside corner
+
+
+def offset_ring(samples, dist):
+    """A ring of samples (wound with the solid on its left) moved `dist` into the solid,
+    edge by edge. Where the solid turns away from it (an inside corner) the moved edges
+    are joined by an arc round the corner; where it turns in, they meet at a point. Where
+    `dist` is more than the shape allows, the result crosses itself: erode_rings keeps
+    only what's really `dist` in."""
+    n = len(samples)
+    out = []
+    for i in range(n):
+        p0, p1, p2 = samples[i - 1][0], samples[i][0], samples[(i + 1) % n][0]
+        ax, ay, la = _unit(p1[0] - p0[0], p1[1] - p0[1])
+        bx, by, lb = _unit(p2[0] - p1[0], p2[1] - p1[1])
+        if not la:
+            ax, ay = bx, by
+        if not lb:
+            bx, by = ax, ay
+        n1, n2 = (-ay, ax), (-by, bx)  # left of each edge: into the solid
+        turn = ax * by - ay * bx
+        dot = ax * bx + ay * by
+        _xy, ctrl, smooth = samples[i]
+        if turn > 1e-9 and 1.0 + dot > 0.02:  # turning in: the moved edges meet
+            k = dist / (1.0 + dot)
+            out.append(((p1[0] + (n1[0] + n2[0]) * k, p1[1] + (n1[1] + n2[1]) * k), ctrl, smooth))
+        elif turn > 1e-9 or (abs(turn) <= 1e-9 and dot > 0):  # straight on, or too sharp to meet
+            out.append(((p1[0] + n1[0] * dist, p1[1] + n1[1] * dist), ctrl, smooth))
+            if not (abs(turn) <= 1e-9 and dot > 0):
+                out.append(((p1[0] + n2[0] * dist, p1[1] + n2[1] * dist), ctrl, smooth))
+        else:  # turning away (or straight back): round the corner, `dist` from it
+            a1 = math.atan2(n1[1], n1[0])
+            sweep = (a1 - math.atan2(n2[1], n2[0])) % math.tau or math.pi
+            steps = max(1, math.ceil(sweep / ARC_STEP))
+            for k in range(steps + 1):
+                a = a1 - sweep * k / steps
+                end = k in (0, steps)
+                out.append(((p1[0] + math.cos(a) * dist, p1[1] + math.sin(a) * dist), end, True))
+    return dedupe_ring(out, eps=dist * 1e-6)
+
+
+def _far_from(q, segs, limit):
+    """Is point q at least `limit` from every segment?"""
+    x, y = q
+    lim2 = limit * limit
+    for (ax, ay), (bx, by) in segs:
+        if (min(ax, bx) - x > limit or x - max(ax, bx) > limit
+                or min(ay, by) - y > limit or y - max(ay, by) > limit):
+            continue
+        dx, dy = bx - ax, by - ay
+        ln = dx * dx + dy * dy
+        u = 0.0 if ln < 1e-18 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / ln))
+        ex, ey = ax + dx * u - x, ay + dy * u - y
+        if ex * ex + ey * ey < lim2:
+            return False
+    return True
+
+
+def erode_rings(rings, dist):
+    """The part of a solid at least `dist` in from every edge, as rings of samples wound
+    with it on their left ([] when nothing is that far in). `rings`: wound the same way
+    and not crossing (as orient_rings and resolve_rings leave them).
+
+    Every ring moved in by `dist` marks out the cells it could be; a cell is in when it's
+    inside the solid and `dist` clear of every edge, so overlaps, folds and shapes too
+    thin for the wall all come out right without special cases."""
+    rings = [r for r in rings if len(r) >= 3]
+    if dist <= 0 or not rings:
+        return rings
+    polys = [[s[0] for s in r] for r in rings]
+    segs = [(p[i], p[(i + 1) % len(p)]) for p in polys for i in range(len(p))]
+    limit = dist * (1.0 - 1e-6)
+    # only the rings round a point, and the edges near it, need looking at (a grid of copies
+    # can be thousands of them)
+    boxes = [_bbox(p) for p in polys]
+    rings_at = _BoxGrid(boxes)
+    segs_at = _BoxGrid([(min(a[0], b[0]) - limit, max(a[0], b[0]) + limit,
+                         min(a[1], b[1]) - limit, max(a[1], b[1]) + limit) for a, b in segs])
+
+    def inside(q):
+        x, y = q
+        n = sum(1 for j in rings_at.at(x, y) if boxes[j][0] <= x <= boxes[j][1] and boxes[j][2] <= y <= boxes[j][3]
+                and point_in_poly(q, polys[j]))
+        return n % 2 == 1 and _far_from(q, [segs[k] for k in segs_at.at(x, y)], limit)
+
+    return region_rings([offset_ring(r, dist) for r in rings], inside)
+
+
+# ---------------------------------------------------------------------------
+# Repeat: copies of some of a shape's outlines in a row (or a grid), or round a centre
+# ---------------------------------------------------------------------------
+
+REPEAT_ITEMS = (('OFF', "Off", "No copies"),
+                ('ROW', "Row", "Copies in a row, each a step on from the last (more rows make a grid)"),
+                ('ROUND', "Round", "Copies turned round a centre: bolt holes, petals, spokes, a clock face"))
+REPEAT_MAX = 64  # copies in a row or round, and rows in a grid
+
+
+def repeat_settings(r):
+    """A repeat (the operator's, or one saved with a shape) as a plain dict, or None for none.
+
+    from / to: the run of the shape's outlines it copies (the first is 0)."""
+    if not r or r.get("mode", 'OFF') not in {'ROW', 'ROUND'}:
+        return None
+    return {"mode": str(r["mode"]), "count": max(1, min(REPEAT_MAX, int(r.get("count", 1)))),
+            "offset": tuple(float(v) for v in r.get("offset", (0.0, 0.0))),
+            "rows": max(1, min(REPEAT_MAX, int(r.get("rows", 1)))), "row_spacing": float(r.get("row_spacing", 0.0)),
+            "stagger": bool(r.get("stagger", False)), "centre": tuple(float(v) for v in r.get("centre", (0.0, 0.0))),
+            "angle": float(r.get("angle", math.tau)), "from": int(r.get("from", 0)), "to": int(r.get("to", 0))}
+
+
+def repeat_moves(rep):
+    """Where each copy goes, the original first: (cos, sin, dx, dy), a turn about the
+    drawing's origin and then a move."""
+    n = rep["count"]
+    if rep["mode"] == 'ROUND':
+        cx, cy = rep["centre"]
+        sweep = max(-math.tau, min(math.tau, rep["angle"]))
+        if abs(abs(sweep) - math.tau) < 1e-6:  # all the way round: evenly, the last one short of the first
+            step = sweep / n
+        else:  # part of the way: the first at the start, the last at the end
+            step = sweep / (n - 1) if n > 1 else 0.0
+        out = []
+        for i in range(n):
+            c, s = math.cos(step * i), math.sin(step * i)
+            out.append((c, s, cx - (c * cx - s * cy), cy - (s * cx + c * cy)))
+        return out
+    ox, oy = rep["offset"]
+    ln = math.hypot(ox, oy)
+    px, py = (-oy / ln, ox / ln) if ln > 1e-12 else (0.0, 1.0)  # more rows go off to the row's left
+    rs = rep["row_spacing"]
+    out = []
+    for j in range(rep["rows"]):
+        k0 = 0.5 if rep["stagger"] and j % 2 else 0.0  # every other row half a step on: a honeycomb
+        out += [(1.0, 0.0, ox * (i + k0) + px * rs * j, oy * (i + k0) + py * rs * j) for i in range(n)]
+    return out
+
+
+def _moved(ring, mv):
+    c, s, dx, dy = mv
+    return [((c * x - s * y + dx, s * x + c * y + dy), ctrl, smooth) for (x, y), ctrl, smooth in ring]
+
+
+def repeat_rings(group, rep, merge=True):
+    """The rings of `group` (even-odd among themselves, like a letter and its holes) copied
+    as `rep` says. Copies that overlap or touch are merged into one piece: a point is in
+    if it's in any copy. (merge=False: just the copies, for a quick look.)"""
+    group = [r for r in group if len(r) >= 3]
+    moves = repeat_moves(rep)
+    if len(moves) < 2 or not group:
+        return group
+    if not merge:
+        return [_moved(r, mv) for mv in moves for r in group]
+    polys = [[s[0] for s in r] for r in group]
+    x0, x1, y0, y1 = _bbox([q for p in polys for q in p])
+    pad = max(x1 - x0, y1 - y0) * 1e-6
+    copies, boxes = [], []
+    for mv in moves:
+        rings = [_moved(r, mv) for r in group]
+        bx0, bx1, by0, by1 = _bbox([s[0] for r in rings for s in r])
+        copies.append(rings)
+        boxes.append((bx0 - pad, bx1 + pad, by0 - pad, by1 + pad))
+    grid = _BoxGrid(boxes, max(x1 - x0, y1 - y0))
+    # copies whose boxes meet, in clusters: each copy on its own is kept as it is
+    parent = list(range(len(copies)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, j in grid.pairs():
+        parent[root(j)] = root(i)
+    clusters = {}
+    for i in range(len(copies)):
+        clusters.setdefault(root(i), []).append(i)
+
+    def inside(q):
+        x, y = q
+        for i in grid.at(x, y):
+            bx0, bx1, by0, by1 = boxes[i]
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                c, s, dx, dy = moves[i]
+                u, v = x - dx, y - dy
+                back = (c * u + s * v, c * v - s * u)  # where it is on the original
+                if sum(point_in_poly(back, p) for p in polys) % 2:
+                    return True
+        return False
+
+    out = []
+    for members in clusters.values():
+        rings = [r for i in members for r in copies[i]]
+        if len(members) > 1:
+            rings = region_rings(rings, inside) or rings
+        out += rings
+    return out
+
+
+def repeat_after_delete(rep, i):
+    """The repeat once outline i is taken out of the shape: the run it copies moves with it."""
+    if rep is None or i >= rep["to"]:
+        return rep
+    return dict(rep, **{"from": rep["from"] - (i < rep["from"]), "to": rep["to"] - 1})
+
+
+def shape_rings(outlines, resolution, rep=None):
+    """Rings of samples to build a shape from: its outlines sampled (any too small to make a
+    ring left out), with the run of them `rep` repeats copied. Returns (rings, the outlines
+    kept, rep with its run counted among those), or None if the first outline is too small."""
+    sampled = [dedupe_ring(sample_outline(o, resolution)) for o in outlines]
+    if not sampled or len(sampled[0]) < 3:
+        return None
+    kept = [i for i, s in enumerate(sampled) if len(s) >= 3]
+    rings = [sampled[i] for i in kept]
+    if rep is not None:
+        a = sum(1 for i in kept if i < rep["from"])
+        b = sum(1 for i in kept if i < rep["to"])
+        rep = dict(rep, **{"from": a, "to": b})
+        if b > a:
+            rings = rings[:a] + rings[b:] + repeat_rings(rings[a:b], rep)
+    return rings, [outlines[i] for i in kept], rep
 
 
 def smoothed_normals(uvs, points, radius):
@@ -2123,11 +2561,6 @@ def wrap_spacing_xy(poly, detail):
     return size / max(4, int(detail))
 
 
-def wrap_spacing(points, detail, holes=()):
-    """Cap point spacing for wrapping: about `detail` points across the shape (all its pieces)."""
-    return wrap_spacing_xy([s[0] for ring in [points, *holes] for s in sample_outline(ring, 12)], detail)
-
-
 def build_curve(name, points, height, bevel, bevel_segments, resolution, holes=()):
     cu = bpy.data.curves.new(name, 'CURVE')
     cu.dimensions = '2D'
@@ -2275,7 +2708,12 @@ def store_outline(ob, points, height, output, resolution, free_only, bevel, beve
         "wrap_method": str(extra.get("wrap_method", 'WALK')),
         # holes and separate pieces (0.4): every extra outline's points, one after another
         "holes": [v for h in holes for v in _flat_points(h)], "hole_sizes": [len(h) for h in holes],
+        # wall thickness (0.5): 0 is solid
+        "wall": float(extra.get("wall", 0.0)), "floor": float(extra.get("floor", 0.0)),
     }
+    rep = repeat_settings(extra.get("repeat"))
+    if rep is not None:  # copies (0.5), of the run of outlines from / to (0 is the first)
+        ob[OUTLINE_KEY]["repeat"] = dict(rep, offset=list(rep["offset"]), centre=list(rep["centre"]))
     # A real link to the object it's wrapped onto, which follows a rename (the name above is
     # kept as well, for files from 0.3.0 / 0.3.1)
     target = bpy.data.objects.get(extra.get("wrap_target") or "") if extra.get("wrap_target") else None
@@ -2286,7 +2724,7 @@ def store_outline(ob, points, height, output, resolution, free_only, bevel, beve
 
 
 OUTLINE_EXTRA = ("fillet", "fillet_segments", "wrap_target", "wrap_detail", "lift", "sink", "wrap_anchor",
-                 "wrap_method", "holes")
+                 "wrap_method", "holes", "wall", "floor", "repeat")
 
 
 def outline_extra(d):
@@ -2309,9 +2747,10 @@ def load_outline(ob):
     d.setdefault("taper", 1.0)  # outlines saved by 0.2
     d["symmetric"] = bool(d.get("symmetric", False))
     for k, v in (("fillet", 0.0), ("fillet_segments", 4), ("wrap_target", ""), ("wrap_detail", 32), ("lift", 0.0),
-                 ("sink", False)):
+                 ("sink", False), ("wall", 0.0), ("floor", 0.0)):
         d.setdefault(k, v)
     d["wrap_anchor"] = tuple(d.get("wrap_anchor", (0.0, 0.0)))
+    d["repeat"] = repeat_settings(d.get("repeat"))
     link = ob.get(WRAP_LINK)
     if link is not None and hasattr(link, "name") and not isinstance(link, str):
         d["wrap_target"] = link.name  # renamed since: follow it
@@ -2406,10 +2845,10 @@ def rebuild_from_outline(ob, d, wrap=None, smap=None):
         h = d["height"] * (2 if d.get("symmetric") else 1)
         new = build_curve(old.name, pts, h, d["bevel"], d["bevel_segments"], d["resolution"], holes=holes)
     else:
-        samples = dedupe_ring(sample_outline(pts, d["resolution"]))
-        if len(samples) < 3:
+        got = shape_rings([pts, *holes], d["resolution"], d.get("repeat"))
+        if got is None:
             return None
-        hole_samples = [s for s in (dedupe_ring(sample_outline(h, d["resolution"])) for h in holes) if len(s) >= 3]
+        samples, *hole_samples = got[0]
         target = bpy.data.objects.get(d.get("wrap_target") or "")
         if target is not None and wrap is None:
             wrap = make_wrap(target, ignore=ob)
@@ -2420,12 +2859,14 @@ def rebuild_from_outline(ob, d, wrap=None, smap=None):
                            d.get("wrap_method", 'WALK'))
             if smap is None:
                 wrap = None
-        spacing = wrap_spacing(pts, d.get("wrap_detail", 32), holes) if wrap is not None else 0.0
+        spacing = wrap_spacing_xy([s[0] for r in got[0] for s in r], d.get("wrap_detail", 32)) \
+            if wrap is not None else 0.0
         new = build_mesh(old.name, samples, d["height"], free_edges_only=d["free_only"],
                          taper=d.get("taper", 1.0), symmetric=d.get("symmetric", False),
                          fillet=d.get("fillet", 0.0), fillet_segments=d.get("fillet_segments", 4), spacing=spacing,
                          overshoot=cut_overshoot(d["height"], spacing) if d["cut"] else 0.0,
-                         sink=d.get("sink", False), holes=hole_samples)
+                         sink=d.get("sink", False), holes=hole_samples, wall=d.get("wall", 0.0),
+                         floor=d.get("floor", 0.0))
         if wrap is not None:
             wrap_mesh(new, ob.matrix_world, smap, d.get("wrap_anchor", (0.0, 0.0)), d.get("lift", 0.0))
     for mat in old.materials:
@@ -2636,7 +3077,14 @@ MODE_KEYS = {'P': 'OUTLINE', 'R': 'RECT', 'C': 'CIRCLE'}
 LENGTH_HINT = ("Typing a length: aim with the mouse   Click / Enter: place point   "
                "Shift: 15°   Backspace: edit   Esc: stop typing")
 EXTRUDE_HINT = ("Move: height   Type: exact height   Click / Enter: finish   B: both ways   "
-                "Wheel / [ ]: taper   H: add a hole or piece   Ctrl: no snap   RMB: back to drawing   Esc: cancel")
+                "Wheel / [ ]: taper   H: add a hole or piece   W: hollow   R: repeat   Ctrl: no snap   "
+                "RMB: back to drawing   Esc: cancel")
+REPEAT_HINTS = {
+    'ROUND': ("Move: the centre they turn round   Wheel / + - / type: how many   R: in a row instead   "
+              "Ctrl: no snap   Click / Enter: done   RMB / Esc: no repeat"),
+    'ROW': ("Move: where the next one goes   Wheel / + - / type: how many   Shift+wheel / [ ]: rows   "
+            "R: round instead   Shift: 15°   Ctrl: no snap   Click / Enter: done   RMB / Esc: no repeat"),
+}
 SNAP_PX = 12.0
 
 
@@ -2671,6 +3119,39 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                                       "(a cut gets a rounded edge)",
                           default=0.0, min=0.0, soft_max=1.0, subtype='DISTANCE', unit='LENGTH')
     fillet_segments: IntProperty(name="Fillet Segments", default=4, min=1, max=32)
+    use_wall: BoolProperty(name="Hollow",
+                           description="Hollow the shape out, leaving walls of a set thickness: boxes, cups, "
+                                       "sleeves, outlined letters (W while pulling it up)",
+                           default=False)
+    wall: FloatProperty(name="Wall", description="How thick the walls are", default=0.1, min=1e-4,
+                        soft_max=1.0, subtype='DISTANCE', unit='LENGTH')
+    floor: FloatProperty(name="Floor",
+                         description="How thick the closed end on the drawing surface is (0: open at both ends)",
+                         default=0.1, min=0.0, soft_max=1.0, subtype='DISTANCE', unit='LENGTH')
+    repeat: EnumProperty(name="Repeat", default='OFF', items=REPEAT_ITEMS, options={'SKIP_SAVE'},
+                         description="Copies of the shape (or of the outlines added last with H): in a row or a "
+                                     "grid, or round a centre. Copies that overlap merge (R while pulling it up)")
+    repeat_count: IntProperty(name="Copies", description="How many there are, the first one included",
+                              default=6, min=1, max=REPEAT_MAX)
+    repeat_offset: FloatVectorProperty(name="Step", description="From one copy to the next", size=2,
+                                       subtype='XYZ', unit='LENGTH', options={'SKIP_SAVE'})
+    repeat_rows: IntProperty(name="Rows", description="Rows of copies: more than one makes a grid",
+                             default=1, min=1, max=REPEAT_MAX, options={'SKIP_SAVE'})
+    repeat_row_spacing: FloatProperty(name="Row Step",
+                                      description="From one row to the next, square to the row (below 0: the "
+                                                  "other way)",
+                                      subtype='DISTANCE', unit='LENGTH', options={'SKIP_SAVE'})
+    repeat_stagger: BoolProperty(name="Stagger", description="Every other row half a step along, like a honeycomb",
+                                 default=False, options={'SKIP_SAVE'})
+    repeat_centre: FloatVectorProperty(name="Centre", description="Where the copies turn round, on the drawing",
+                                       size=2, subtype='XYZ', unit='LENGTH', options={'SKIP_SAVE'})
+    repeat_angle: FloatProperty(name="Angle",
+                                description="How far round the copies go: all the way spreads them evenly, less "
+                                            "puts the last one at the end",
+                                default=math.tau, min=-math.tau, max=math.tau, subtype='ANGLE',
+                                options={'SKIP_SAVE'})
+    repeat_from: IntProperty(options={'HIDDEN', 'SKIP_SAVE'})  # the run of outlines copied
+    repeat_to: IntProperty(options={'HIDDEN', 'SKIP_SAVE'})
     wrap: BoolProperty(name="Wrap to Surface",
                        description="On a curved surface (a sphere, a cylinder...), wrap the shape round it like a "
                                    "sticker, and snap to its vertices",
@@ -2746,13 +3227,32 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         row = layout.row()
         row.active = self.attach != 'CUT' or target is None
         row.prop(self, "symmetric")
+        forced = (self.attach in {'JOIN', 'CUT'} and target is not None) or self.use_wall or self.repeat != 'OFF'
+        as_mesh = self.output == 'MESH' or forced  # a curve can't be hollow, repeated or merged
         row = layout.row()
-        row.active = self.output == 'MESH' or (self.attach in {'JOIN', 'CUT'} and target is not None)
+        row.active = as_mesh
         row.prop(self, "taper", slider=True)
         row = layout.row()
-        row.active = self.attach not in {'JOIN', 'CUT'} or target is None
+        row.active = not forced
         row.prop(self, "output")
-        as_mesh = self.output == 'MESH' or (self.attach in {'JOIN', 'CUT'} and target is not None)
+        layout.prop(self, "use_wall")
+        if self.use_wall:
+            layout.prop(self, "wall")
+            row = layout.row()
+            row.active = not self.symmetric and not (self.attach == 'CUT' and target is not None)
+            row.prop(self, "floor")
+        layout.row().prop(self, "repeat", expand=True)
+        if self.repeat != 'OFF':
+            layout.prop(self, "repeat_count")
+            if self.repeat == 'ROW':
+                layout.prop(self, "repeat_offset")
+                layout.prop(self, "repeat_rows")
+                if self.repeat_rows > 1:
+                    layout.prop(self, "repeat_row_spacing")
+                    layout.prop(self, "repeat_stagger")
+            else:
+                layout.prop(self, "repeat_centre")
+                layout.prop(self, "repeat_angle")
         if target is not None:
             row = layout.row()
             row.active = bool(self.surface_material)
@@ -2781,7 +3281,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if self.bevel > 0:
             layout.prop(self, "bevel_segments")
             row = layout.row()
-            row.active = self.output == 'MESH'
+            row.active = as_mesh
             row.prop(self, "bevel_free_only")
 
     def _has_curves(self):
@@ -2790,6 +3290,19 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             if any(not segment_is_straight(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))):
                 return True
         return False
+
+    def _repeat(self, n):
+        """The repeat (see repeat_settings) of a shape of n outlines, or None for none."""
+        mode = getattr(self, "repeat", 'OFF')
+        if mode == 'OFF':
+            return None
+        a, b = self.repeat_from, self.repeat_to
+        if self.is_text or not 0 <= a < b:  # a text on its own, whatever its words are now: all of it
+            a, b = 0, n
+        return repeat_settings({"mode": mode, "count": self.repeat_count, "offset": tuple(self.repeat_offset),
+                                "rows": self.repeat_rows, "row_spacing": self.repeat_row_spacing,
+                                "stagger": self.repeat_stagger, "centre": tuple(self.repeat_centre),
+                                "angle": self.repeat_angle, "from": a, "to": b})
 
     # -- building ----------------------------------------------------------
 
@@ -2807,19 +3320,17 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.report({'WARNING'}, "A shape needs at least 3 points")
             return {'CANCELLED'}
         frame = plane_frame(self.plane_origin, self.plane_normal, self.plane_xaxis)
-        samples = dedupe_ring(sample_outline(pts, self.resolution))
-        if len(samples) < 3:
+        got = shape_rings([pts, *extra], self.resolution, self._repeat(1 + len(extra)))
+        if got is None:
             self.report({'WARNING'}, "Shape is too small")
             return {'CANCELLED'}
-        holes, hole_samples = [], []  # holes in it and pieces beside it
-        for h in extra:
-            s = dedupe_ring(sample_outline(h, self.resolution))
-            if len(s) >= 3:
-                holes.append(h)
-                hole_samples.append(s)
-        cx, cy = bounds_center([s[0] for ring in [samples, *hole_samples] for s in ring])
+        rings, kept, rep = got  # every ring to build (copies too), and the outlines they came from
+        holes = kept[1:]  # holes in it and pieces beside it
+        cx, cy = bounds_center([s[0] for ring in rings for s in ring])
         shift = lambda xy: (xy[0] - cx, xy[1] - cy)
         local_holes = [[_shift_point(p, cx, cy) for p in h] for h in holes]
+        if rep is not None:
+            rep["centre"] = shift(rep["centre"])
         name = "Shape"
 
         target = bpy.data.objects.get(self.target) if self.target else None
@@ -2831,7 +3342,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.report({'WARNING'},
                         f"{target.name} shares its mesh with other objects, so the shape was only parented")
             attach = 'PARENT'
-        output = 'MESH' if attach in {'JOIN', 'CUT'} else self.output
+        wall = self.wall if getattr(self, "use_wall", False) else 0.0
+        floor = getattr(self, "floor", 0.0)
+        # a curve can't be hollow, or merge copies that overlap
+        output = 'MESH' if attach in {'JOIN', 'CUT'} or wall > 0 or rep is not None else self.output
         height = self.height
         symmetric = self.symmetric and attach != 'CUT'  # a cut always goes into the surface
         lift = 0.0
@@ -2851,9 +3365,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             mat = frame @ Matrix.Translation((cx, cy, 0.0 if symmetric else self.height * 0.5))
         else:
             mat = frame @ Matrix.Translation((cx, cy, lift))
-            local = [(shift(s[0]), s[1], s[2]) for s in samples]
-            local_hole_s = [[(shift(s[0]), s[1], s[2]) for s in h] for h in hole_samples]
-            everything = [q[0] for ring in [local, *local_hole_s] for q in ring]
+            local_rings = [[(shift(s[0]), s[1], s[2]) for s in r] for r in rings]
+            everything = [q[0] for ring in local_rings for q in ring]
             if getattr(self, "has_wrap_anchor", False):
                 anchor = shift(tuple(self.wrap_anchor))
             else:
@@ -2863,15 +3376,15 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             smap = map_for(wrap, mat, anchor, lift, method)
             if smap is not None:
                 step = wrap_spacing_xy(everything, 24)
-                edge = [q for ring in [local, *local_hole_s] for q in resample_ring(ring, step)]
+                edge = [q for ring in local_rings for q in resample_ring(ring, step)]
                 if smap.flat([(q[0][0] - anchor[0], q[0][1] - anchor[1]) for q in edge]):
                     smap = None  # all on one flat face: nothing to bend, keep the mesh light
             wrap = wrap if smap is not None else None
             spacing = wrap_spacing_xy(everything, self.wrap_detail) if wrap is not None else 0.0
-            data = build_mesh(name, local, height, free_edges_only=self.bevel_free_only, taper=self.taper,
+            data = build_mesh(name, local_rings[0], height, free_edges_only=self.bevel_free_only, taper=self.taper,
                               symmetric=symmetric, fillet=self.fillet, fillet_segments=self.fillet_segments,
                               spacing=spacing, overshoot=cut_overshoot(height, spacing) if attach == 'CUT' else 0.0,
-                              sink=target is not None, holes=local_hole_s)
+                              sink=target is not None, holes=local_rings[1:], wall=wall, floor=floor)
             if wrap is not None:
                 wrap_mesh(data, mat, smap, anchor, lift)
             wrapped_on = target.name if wrap is not None else ""
@@ -2895,7 +3408,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                           wrap_target="" if curve else wrapped_on, wrap_detail=self.wrap_detail, lift=lift,
                           wrap_anchor=(0.0, 0.0) if curve else anchor,
                           wrap_method=getattr(self, "wrap_method", 'WALK'),
-                          sink=target is not None, holes=local_holes)
+                          sink=target is not None, holes=local_holes, wall=wall, floor=floor, repeat=rep)
         if output == 'MESH' and self.bevel > 0 and abs(height) > 1e-6:
             mod = obj.modifiers.new("Bevel", 'BEVEL')
             mod.width = self.bevel
@@ -3483,6 +3996,15 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.snap_kind = None
         self.cur_taper = 1.0       # every new shape starts straight and one way
         self.cur_symmetric = False
+        self._inner_cache = None   # a hollow shape's inner walls, for the preview
+        self.group_starts = [0]    # where each set of outlines starts: the shape, then each H
+        self.rep_group = None      # (from, to) the outlines Repeat copies; to is None while they're being drawn
+        self.placing = False       # R: the mouse places the repeat's centre / step
+        self.rep_typed = ""
+        self.repeat = 'OFF'
+        self._rep_cache = None
+        self._rep_quick = False    # the preview's copies aren't merged (a big repeat being placed)
+        self._rep_moves = []       # where the preview's copies go
 
         args = (context,)
         self._h3d = bpy.types.SpaceView3D.draw_handler_add(self._draw_3d, args, 'WINDOW', 'POST_VIEW')
@@ -3512,6 +4034,249 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         m = self._mirror_now(context)
         return m if m is not None and self.mode == 'OUTLINE' and pts and on_mirror(pts[0]["co"], *m) else None
 
+    def _floored(self):
+        """Does the hollow shape being pulled up get a floor? (Not both ways, and not a cut.)"""
+        cutting = self.attach == 'CUT' and bool(getattr(self, "locked_target", ""))
+        return self.floor > 1e-9 and not self.cur_symmetric and not cutting
+
+    def _inner_rings(self, bases):
+        """The insides of a hollow shape's walls, in drawing coordinates: worked out again
+        only when the outlines or the wall change, not on every redraw."""
+        key = (self.wall, tuple(s[0] for b in bases for s in b))
+        got = getattr(self, "_inner_cache", None)
+        if got is None or got[0] != key:
+            rings = resolve_rings(orient_rings([dedupe_ring(b) for b in bases]))
+            got = (key, erode_rings(rings, self.wall))
+            self._inner_cache = got
+        return got[1]
+
+    # -- repeat (R while pulling up) ----------------------------------------------------------
+
+    def _group_start(self):
+        """Where the set of outlines being drawn starts: 0, or where H was last pressed."""
+        while len(self.group_starts) > 1 and self.group_starts[-1] > len(self.rings_done):
+            self.group_starts.pop()
+        return self.group_starts[-1]
+
+    def _check_repeat(self):
+        """After going back into outlines closed earlier: a repeat of ones that aren't there any
+        more goes, and one of the set being drawn again takes in what's added to it again."""
+        g, n = self.rep_group, len(self.rings_done)
+        if g is None:
+            return
+        if g[0] > n:
+            self.rep_group, self.repeat = None, 'OFF'
+        elif g[1] is not None and n < g[1]:
+            self.rep_group = (g[0], None)
+
+    def _rep_span(self, n):
+        """(from, to): the run of the shape's n outlines that the repeat copies."""
+        a, b = self.rep_group
+        return a, n if b is None else b
+
+    def _rep_measure(self):
+        """Measure up the outlines being repeated: their points and middle, and the spots a
+        centre to turn them round snaps to: the middle of what was drawn before them, the
+        middle of the face they're on, the first click, and their own middle."""
+        outlines = [*self.rings_done, self.pts]
+        a, b = self._rep_span(len(outlines))
+        polys = [[s[0] for s in sample_outline(r, 12)] for r in outlines[a:b]]
+        before = [s[0] for r in outlines[:a] for s in sample_outline(r, 12)]
+        self._rep_polys = polys
+        self._rep_pts = [q for p in polys for q in p]
+        self._rep_mid = bounds_center(self._rep_pts)
+        spots = []  # most likely first
+        if before:
+            spots.append(bounds_center(before))
+        face = self.locked_face
+        if face and getattr(self, "smap", None) is None:
+            loc = [self._to_local(v) for v in face]
+            spots.append((sum(p[0] for p in loc) / len(loc), sum(p[1] for p in loc) / len(loc)))
+        if a == 0:
+            first = tuple(self.wrap_anchor)
+        else:  # a later set's first click, if it was drawn point by point
+            first = tuple(outlines[a][0]["co"]) if self.mode == 'OUTLINE' else None
+        self._rep_first = first
+        self._rep_spots = spots + ([first] if first is not None else []) + [self._rep_mid]
+
+    def _rep_defaults(self):
+        """Start a repeat of the outlines being drawn off somewhere sensible: round the middle
+        of what was drawn before them (else of the face they're on, else the first click, if
+        that isn't right inside them), or in a row along the drawing's X, half their size apart."""
+        self._rep_measure()
+        x0, x1, y0, y1 = _bbox(self._rep_pts)
+        w, h = x1 - x0, y1 - y0
+        size = max(w, h, 1e-6)
+        polys = self._rep_polys
+
+        def deep(q):  # well inside them: copies turned round it would only pile up on each other
+            return sum(point_in_poly(q, p) for p in polys) % 2 == 1 and all(
+                _dist_to_ring(q, p) > size * 0.02 for p in polys)
+
+        # a circle, say, drawn from its middle: round a point below it, so they make a ring
+        centre = (self._rep_mid[0], self._rep_mid[1] - size)
+        for q in self._rep_spots[:-1]:  # (the last is their own middle)
+            if not deep(q):
+                centre = q
+                break
+        self.repeat_centre = centre
+        gap = min(w, h) * 0.5 or size * 0.5
+        self.repeat_offset = (w + gap, 0.0)
+        self.repeat_row_spacing = h + gap
+
+    def _row_spacing_for(self, dx, dy):
+        """Rows as far apart as the row's copies are: the same gap between them."""
+        ln = math.hypot(dx, dy)
+        if ln < 1e-12:
+            return self.repeat_row_spacing
+        ux, uy = dx / ln, dy / ln
+        along = [x * ux + y * uy for x, y in self._rep_pts]
+        perp = [y * ux - x * uy for x, y in self._rep_pts]
+        spacing = (max(perp) - min(perp)) + ln - (max(along) - min(along))
+        return spacing if spacing > 1e-9 else ln
+
+    def _start_repeat(self, context):
+        """R while pulling a shape up: repeat the outlines being drawn (in a row or round), and
+        let the mouse place them."""
+        start = self._group_start()
+        if self.rep_group is None or self.rep_group[0] != start:
+            if self.rep_group is not None:
+                self.report({'INFO'}, "A shape repeats one set of outlines: these ones now")
+            self.rep_group = (start, None)
+            self.repeat = 'ROUND'
+            self._rep_defaults()
+        else:
+            self._rep_measure()
+        self.placing = True
+        self.rep_typed = ""
+        self.snap_kind = self.snap_world = None
+        context.workspace.status_text_set(REPEAT_HINTS[self.repeat])
+
+    def _end_repeat(self, context, event, keep=True):
+        """Back to pulling the shape up, from the height it was at (wherever the mouse is now)."""
+        if not keep:
+            self.repeat, self.rep_group = 'OFF', None
+        self.placing = False
+        self.rep_typed = ""
+        self.snap_kind = self.snap_world = None
+        if not self.typed:
+            self.height_zero = self._raw_height(context, (event.mouse_region_x, event.mouse_region_y)) \
+                - self.cur_height
+        context.workspace.status_text_set(EXTRUDE_HINT)
+
+    def _rep_centre_at(self, context, event):
+        """The centre under the mouse, on the drawing: snapped to the spots _rep_measure found,
+        then the face's corners and edges, then the grid (none with Ctrl)."""
+        mouse = (event.mouse_region_x, event.mouse_region_y)
+        raw = self._mouse_local(context, mouse, event, snap=False)
+        if raw is None:
+            return None
+        if not event.ctrl:
+            m = Vector(mouse)
+            best, best_d = None, SNAP_PX
+            for xy in self._rep_spots:
+                px = self._to_px(context, self._pos(xy, 0.0))
+                if px is not None and (px - m).length < best_d:
+                    best, best_d = xy, (px - m).length
+            if best is not None:
+                self.snap_kind, self.snap_world = 'VERT', self._pos(best, 0.0)
+                return best
+            got = self._geo_snap(context, event, raw, self.plane, self.locked_face)
+            if got is not None:
+                return got
+        return self._mouse_local(context, mouse, event)
+
+    def _place_repeat(self, context, event):
+        """Follow the mouse: the centre the copies turn round, or where the next one in the row goes."""
+        self.snap_kind = self.snap_world = None
+        if self.repeat == 'ROUND':
+            xy = self._rep_centre_at(context, event)
+            if xy is not None:
+                self.repeat_centre = xy
+            return
+        xy = self._mouse_local(context, (event.mouse_region_x, event.mouse_region_y), event, snap=False)
+        if xy is None:
+            return
+        g = self._rep_mid
+        s = self._settings(context)
+        if event.shift:
+            xy = snap_angle(g, xy)
+        elif s.axis_lock:
+            xy = lock_to_axis(g, xy)[0]
+        dx, dy = xy[0] - g[0], xy[1] - g[1]
+        if s.use_snap and not event.ctrl and s.snap_step > 0:
+            if event.shift:  # keep the angle, snap how far
+                ln = math.hypot(dx, dy)
+                k = snap_value(ln, s.snap_step) / ln if ln > 1e-12 else 0.0
+                dx, dy = dx * k, dy * k
+            else:
+                dx, dy = snap_value(dx, s.snap_step), snap_value(dy, s.snap_step)
+        self.repeat_offset = (dx, dy)
+        self.repeat_row_spacing = self._row_spacing_for(dx, dy)
+
+    def _repeat_label(self, context):
+        n = self.repeat_count
+        if self.repeat == 'ROUND':
+            return f"{n} round"
+        text = f"{n} in a row, {format_length(context, math.hypot(*self.repeat_offset))} apart"
+        return text + (f", {self.repeat_rows} rows" if self.repeat_rows > 1 else "")
+
+    def _modal_repeat(self, context, event):
+        """Placing a repeat: the mouse sets the centre (round) or the step (in a row)."""
+        t, v = event.type, event.value
+        which, step = option_key(event)
+        if which == 'COUNT':
+            self.repeat_count = max(1, min(REPEAT_MAX, self.repeat_count + step))
+            self.rep_typed = ""
+        elif which == 'AMOUNT' and self.repeat == 'ROW':
+            self.repeat_rows = max(1, min(REPEAT_MAX, self.repeat_rows + step))
+        elif t in NAV_EVENTS or (t.startswith('NUMPAD_') and t not in NUM_KEYS and t != 'NUMPAD_ENTER'):
+            return {'PASS_THROUGH'}
+        elif v == 'PRESS' and t in {'ESC', 'RIGHTMOUSE'}:
+            self._end_repeat(context, event, keep=False)
+        elif v == 'PRESS' and t in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER', 'SPACE'}:
+            self._end_repeat(context, event)
+        elif v == 'PRESS' and t == 'R':
+            self.repeat = 'ROW' if self.repeat == 'ROUND' else 'ROUND'
+            self._place_repeat(context, event)
+            context.workspace.status_text_set(REPEAT_HINTS[self.repeat])
+        elif v == 'PRESS' and t in NUM_KEYS and NUM_KEYS[t] != '.':
+            self.rep_typed = (self.rep_typed + NUM_KEYS[t])[-2:]
+            if int(self.rep_typed):
+                self.repeat_count = min(REPEAT_MAX, int(self.rep_typed))
+        elif v == 'PRESS' and t == 'BACK_SPACE':
+            self.rep_typed = self.rep_typed[:-1]
+            if self.rep_typed and int(self.rep_typed):
+                self.repeat_count = min(REPEAT_MAX, int(self.rep_typed))
+        elif t == 'MOUSEMOVE' or t in {'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT'}:
+            self._place_repeat(context, event)
+        if self.placing:
+            context.area.header_text_set(f"Repeat: {self._repeat_label(context)}")
+        else:
+            context.area.header_text_set(None)
+        return {'RUNNING_MODAL'}
+
+    def _repeated(self, bases):
+        """The rings with the repeat's copies (merged where they overlap), for the preview:
+        worked out again only when the outlines or the repeat change."""
+        a, b = self._rep_span(len(bases))
+        rep = repeat_settings({"mode": self.repeat, "count": self.repeat_count, "offset": tuple(self.repeat_offset),
+                               "rows": self.repeat_rows, "row_spacing": self.repeat_row_spacing,
+                               "stagger": self.repeat_stagger, "centre": tuple(self.repeat_centre),
+                               "angle": self.repeat_angle, "from": a, "to": b})
+        # Moving the mouse while placing a big one: just the copies (merging them is left for
+        # when it's placed), so the viewport keeps up
+        self._rep_moves = repeat_moves(rep)
+        merge = not self.placing or len(self._rep_moves) * sum(len(r) for r in bases[a:b]) <= 3000
+        self._rep_quick = not merge
+        key = (tuple(sorted(rep.items())), merge, tuple(s[0] for r in bases for s in r))
+        got = self._rep_cache
+        if got is None or got[0] != key:
+            rings = [dedupe_ring(r) for r in bases]
+            got = (key, rings[:a] + rings[b:] + repeat_rings(rings[a:b], rep, merge))
+            self._rep_cache = got
+        return got[1]
+
     def _first_centre(self):
         """The middle of what's drawn so far: the mirror line runs through it for a quick shape
         (all of a text), or when Mirror is turned on after the first outline is done."""
@@ -3538,6 +4303,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         """H while extruding: draw another outline on the same surface. Inside the shape it
         makes a hole (inside a hole, a piece again); beside it, another piece."""
         self.rings_done.append(self.pts)
+        n = len(self.rings_done)
+        self.group_starts.append(n)  # a new set of outlines
+        if self.rep_group is not None and self.rep_group[1] is None:
+            self.rep_group = (self.rep_group[0], n)  # the repeat stays with the ones drawn so far
         self.pts = []
         self.mirror_half, self.rings_added = None, 0
         self.text_alone = False
@@ -3553,6 +4322,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     def _back_to_height(self, context, event):
         """Leave the outline being added (if any) and go back to extruding the others."""
         self.pts = self.rings_done.pop()
+        self._check_repeat()
         self.q_anchor = self.q_end = self.q_tip = None
         self._start_extrude(context, event, mirror=False)  # mirrored already
 
@@ -3670,6 +4440,13 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.has_wrap_anchor = True
         self.target = self.locked_target
         self.surface_material = getattr(self, "locked_material", "") if self.locked_target else ""
+        if self.repeat == 'OFF' or self.rep_group is None:
+            # none, but the redo panel can still turn one on: for the last outlines drawn, set up
+            # somewhere sensible
+            self.repeat = 'OFF'
+            self.rep_group = (self._group_start(), None)
+            self._rep_defaults()
+        self.repeat_from, self.repeat_to = self._rep_span(len(outlines))
         return self.execute(context)
 
     def modal(self, context, event):
@@ -3682,6 +4459,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     def _modal(self, context, event):
         context.area.tag_redraw()
         t, v = event.type, event.value
+        if self.stage == 'EXTRUDE' and self.placing:
+            return self._modal_repeat(context, event)
 
         # Picked from the Q menu (or the header) while drawing
         if self.stage == 'DRAW' and self._settings(context).mode != self.mode:
@@ -3761,6 +4540,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                         self.mirror_at = None
                 elif self.rings_done:  # back into the last outline closed
                     self.pts = self.rings_done.pop()
+                    self._check_repeat()
                     context.workspace.status_text_set(self._draw_hint())
             elif t == 'RIGHTMOUSE' and v == 'PRESS':
                 if self.rings_done:
@@ -3782,11 +4562,17 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 self.pts = self.mirror_half
             for _ in range(self.rings_added):
                 self.rings_done.pop()
+            self._check_repeat()
             self.mirror_half, self.rings_added = None, 0
             context.area.header_text_set(None)
             context.workspace.status_text_set(self._draw_hint())
         elif v == 'PRESS' and t == 'H':
             self._add_outline(context)
+            return {'RUNNING_MODAL'}
+        elif v == 'PRESS' and t == 'R':
+            self._start_repeat(context)
+            self._place_repeat(context, event)
+            context.area.header_text_set(f"Repeat: {self._repeat_label(context)}")
             return {'RUNNING_MODAL'}
         elif v == 'PRESS' and t in NUM_KEYS:
             self.typed += NUM_KEYS[t]
@@ -3804,12 +4590,20 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 self.report({'INFO'}, "A cut always goes one way, into the surface")
             else:
                 self.cur_symmetric = not self.cur_symmetric
+        elif v == 'PRESS' and t == 'W':
+            self.use_wall = not self.use_wall
 
         if self.stage == 'EXTRUDE':
             shown = typed_label(context, self.typed)[:-1] if self.typed else format_length(context, self.cur_height)
             extra = "   Both ways" if self.cur_symmetric else ""
             if abs(self.cur_taper - 1.0) > 1e-6:
                 extra += f"   Taper: {round(self.cur_taper * 100)}%"
+            if self.use_wall:
+                extra += f"   Hollow: {format_length(context, self.wall)} walls"
+                if self._floored():
+                    extra += f", {format_length(context, self.floor)} floor"
+            if self.repeat != 'OFF':
+                extra += f"   Repeat: {self._repeat_label(context)}"
             if getattr(self, "crossing", False):
                 extra += "   Red: edges cross or fold over"
             context.area.header_text_set(f"Height: {shown}{extra}")
@@ -3971,10 +4765,34 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             loop += [face[i], face[(i + 1) % len(face)]]
         _draw_lines(loop, (*COL_HANDLE[:3], 0.35 if locked else 0.9), 1.5 if locked else 2.5)
 
+    def _placer(self, plane):
+        """pos(xy, z): _pos, set up once per redraw, as it's called for every point drawn (a grid
+        of copies can be tens of thousands)."""
+        plane = plane or self.plane
+        smap = getattr(self, "smap", None)
+        if smap is not None and plane is self.plane:
+            ax, ay = self.wrap_anchor
+            return lambda xy, z: smap.place(xy[0] - ax, xy[1] - ay, z)
+        o, n, x = plane
+        y = n.cross(x)
+        (ox, oy, oz), (nx, ny, nz), (xx, xy_, xz), (yx, yy, yz) = o, n, x, y
+        return lambda p, z: Vector((ox + xx * p[0] + yx * p[1] + nx * z, oy + xy_ * p[0] + yy * p[1] + ny * z,
+                                    oz + xz * p[0] + yz * p[1] + nz * z))
+
+    def _fill(self, polys):
+        """fill_tris for the preview, worked out again only when the outlines change."""
+        key = tuple(q for p in polys for q in p)
+        got = getattr(self, "_fill_cache", None)
+        if got is None or got[0] != key:
+            got = (key, fill_tris(polys))
+            self._fill_cache = got
+        return got[1]
+
     def _draw_shape(self, context, plane):
         pts = self._preview_points()
         h = self.cur_height if self.stage == 'EXTRUDE' else 0.0
-        to_w = lambda xy: self._pos(xy, 0.0, plane)  # noqa: E731
+        pos = self._placer(plane)
+        to_w = lambda xy: pos(xy, 0.0)  # noqa: E731
         self.crossing = False
         done = [r for r in getattr(self, "rings_done", ()) if len(r) >= 2]  # closed already (H)
         if self.stage == 'DRAW':  # a text's other letters, while sizing it
@@ -3983,61 +4801,93 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         whole = mirror_outline(pts, *half) if half is not None else pts
         closed = len(whole) >= 2 and (self.stage == 'EXTRUDE' or len(whole) >= 3)
         outlines = done + ([whole] if closed else [])
-        bases = [sample_outline(r, 16, closed=True) for r in outlines]
+        drawn = [sample_outline(r, 16, closed=True) for r in outlines]
+        repeating = self.stage == 'EXTRUDE' and bool(outlines) and self.repeat != 'OFF' and self.rep_group is not None
+        bases = self._repeated(drawn) if repeating else drawn  # with the copies
         wrapped = [self._wrap_samples(b) for b in bases]
         rings_w = [[to_w(s[0]) for s in sm] for sm in wrapped]
+        # (not while a big repeat is following the mouse: its walls come back once it's placed)
+        hollow = self.stage == 'EXTRUDE' and bool(outlines) and self.use_wall and not (repeating and self._rep_quick)
+        inner = [self._wrap_samples(r) for r in self._inner_rings(bases)] if hollow else []
+        floored = bool(inner) and self._floored()
 
         if outlines:
             # translucent fill, holes left open. Only the drawn shape is filled; while extruding,
             # the rest is lines, so the shape stays readable instead of stacking up into a block.
-            # Filled as the caps will be: letters side by side, holes, overlaps.
-            co2, tris = fill_tris([[s[0] for s in sm] for sm in wrapped])
-            n_ring = sum(len(rw) for rw in rings_w)
-            _draw_tris([w for rw in rings_w for w in rw] + [to_w(xy) for xy in co2[n_ring:]], tris, COL_FILL)
+            # Filled as the caps will be: letters side by side, holes, overlaps (and only the
+            # walls of a shape hollowed right through).
+            fill = wrapped + ([] if floored else inner)
+            moves = self._rep_moves if repeating and self._rep_quick and getattr(self, "smap", None) is None else None
+            if moves and self._rep_span(len(drawn)) == (0, len(drawn)):
+                # a big repeat following the mouse, its copies not merged yet: fill one and stamp it
+                # (filled together, the overlaps would show as holes, and take a while)
+                co1, tri1 = self._fill([[s[0] for s in sm] for sm in bases[:len(bases) // len(moves)]])
+                _draw_tris([to_w((c * x - s * y + dx, s * x + c * y + dy)) for c, s, dx, dy in moves for x, y in co1],
+                           [[i + k * len(co1) for i in t] for k in range(len(moves)) for t in tri1], COL_FILL)
+            else:
+                co2, tris = self._fill([[s[0] for s in sm] for sm in fill])
+                fill_w = [to_w(s[0]) for sm in fill for s in sm]
+                _draw_tris(fill_w + [to_w(xy) for xy in co2[len(fill_w):]], tris, COL_FILL)
             # an outline that crosses itself: probably not what was meant. Checked on the plain
             # outlines (the extra wrap points can't add a crossing)
-            bad = self._crossings([[q[0] for q in b] for b in bases])
+            bad = self._crossings([[q[0] for q in b] for b in drawn])
             if bad:
                 self.crossing = True
-                ends = [(bases[r][i][0], bases[r][(i + 1) % len(bases[r])][0]) for r, i in bad]
+                ends = [(drawn[r][i][0], drawn[r][(i + 1) % len(drawn[r])][0]) for r, i in bad]
                 _draw_lines([to_w(xy) for e in ends for xy in e], COL_CROSS, 4.0)
             for rw in rings_w[:len(done)] if self.stage == 'DRAW' else ():  # the ones closed already
                 _draw_lines([w for i in range(len(rw)) for w in (rw[i], rw[(i + 1) % len(rw)])], COL_LINE, 2.5)
 
         if self.stage == 'EXTRUDE' and outlines:
-            ax, ay = self.anchor_xy
-            as_mesh = self.output == 'MESH' or (self.locked_target and self.attach in {'JOIN', 'CUT'})
+            # tapered about the middle of everything (copies too), as it's built
+            ax, ay = bounds_center([s[0] for b in bases for s in b]) if repeating else self.anchor_xy
+            as_mesh = self.output == 'MESH' or (self.locked_target and self.attach in {'JOIN', 'CUT'}) \
+                or self.use_wall or repeating
             taper = self.cur_taper if as_mesh else 1.0  # curves don't taper
-            # A cog or star has dozens of corners: a few guides read better than a cage
-            guides = max(4, 16 // len(outlines))
-            for samples, ring in zip(wrapped, rings_w, strict=True):
-                _draw_lines([w for i in range(len(ring)) for w in (ring[i], ring[(i + 1) % len(ring)])],
-                            COL_LINE, 2.5)                                          # the drawn shape
+            # A cog or star has dozens of corners: a few guides read better than a cage. Lots of
+            # outlines (a grid of copies) get them on a handful only
+            guides = max(4, 16 // len(bases))
+            every = max(1, math.ceil(len(bases) / 24))
+            drawn_l, top_l, folded, dashes = [], [], [], []  # all drawn at once: a grid can be thousands
+            for k, (samples, ring) in enumerate(zip(wrapped, rings_w, strict=True)):
+                m = len(ring)
+                drawn_l += [w for i in range(m) for w in (ring[i], ring[(i + 1) % m])]  # the drawn shape
                 xys = [q[0] for q in samples]
-                corner_xy = [q[0] for q in samples if q[1]] or xys[::8]
+                corner_xy = ([q[0] for q in samples if q[1]] or xys[::8]) if k % every == 0 else []
                 corner_xy = corner_xy[::max(1, math.ceil(len(corner_xy) / guides))]
                 for sign in ((1, -1) if self.cur_symmetric else (1,)):
                     def far(xy, sign=sign):
-                        return self._pos((ax + (xy[0] - ax) * taper, ay + (xy[1] - ay) * taper), h * sign, plane)
+                        return pos((ax + (xy[0] - ax) * taper, ay + (xy[1] - ay) * taper), h * sign)
                     top = [far(xy) for xy in xys]
-                    top_loop = []
-                    for i in range(len(top)):
-                        top_loop += [top[i], top[(i + 1) % len(top)]]
-                    _draw_lines(top_loop, COL_LINE_SOFT, 1.5)                       # where it ends up
+                    top_l += [w for i in range(m) for w in (top[i], top[(i + 1) % m])]  # where it ends up
                     # Where the far edge runs backwards the walls have folded through each
                     # other (a tight hollow, or more height than the bend allows): show it in red
-                    m = len(top)
-                    folded = []
                     for i in range(m):
                         e, f = ring[(i + 1) % m] - ring[i], top[(i + 1) % m] - top[i]
                         if f.length > 1e-9 and e.length > 1e-9 and e.dot(f) <= 0:
                             folded += [top[i], top[(i + 1) % m]]
-                    if folded:
-                        self.crossing = True
-                        _draw_lines(folded, COL_CROSS, 4.0)
-                    _draw_dashed(context, [(to_w(xy), far(xy)) for xy in corner_xy], COL_LINE_SOFT, 1.5)
+                    dashes += [(to_w(xy), far(xy)) for xy in corner_xy]
+            _draw_lines(drawn_l, COL_LINE, 2.5)
+            _draw_lines(top_l, COL_LINE_SOFT, 1.5)
+            if folded:
+                self.crossing = True
+                _draw_lines(folded, COL_CROSS, 4.0)
+            _draw_dashed(context, dashes, COL_LINE_SOFT, 1.5)
+            if inner and abs(h) > 1e-9:  # the inside of the walls: at the far end, and at the floor
+                zf = math.copysign(self.floor, h) if floored else 0.0
+                levels = [h, -h] if self.cur_symmetric else [h, zf]
+                inner_l = []
+                for samples in inner:
+                    xys = [q[0] for q in samples]
+                    for z in levels:
+                        sc = 1.0 + (taper - 1.0) * abs(z) / abs(h)
+                        ring = [pos((ax + (x - ax) * sc, ay + (y - ay) * sc), z) for x, y in xys]
+                        inner_l += [w for i in range(len(ring)) for w in (ring[i], ring[(i + 1) % len(ring)])]
+                _draw_lines(inner_l, COL_LINE_SOFT, 1.5)
             base = self.ex_base
             _draw_dashed(context, [(base, base + self.ex_normal * h)], COL_ARROW, 2.0, 9.0, 5.0)  # the shaft
+            if self.placing:
+                self._draw_repeat_marks(context, to_w)
         elif len(pts) >= 2:
             ring = rings_w[-1] if closed else []
             open_samples = self._wrap_samples(sample_outline(pts, 16, closed=False), closed=False)
@@ -4101,6 +4951,39 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 _draw_points([to_w(self.pts[0]["co"])], COL_FIRST, 13.0 if self.closing else 9.0)
             if self.hover is not None and not self.closing and not self.lmb_down:
                 _draw_hover(to_w(self.hover), self.snap_kind)
+
+    def _rep_marker(self):
+        """Where the repeat being placed is shown: its centre, or the next one in the row's middle."""
+        if self.repeat == 'ROUND':
+            return tuple(self.repeat_centre)
+        return self._rep_mid[0] + self.repeat_offset[0], self._rep_mid[1] + self.repeat_offset[1]
+
+    def _draw_repeat_marks(self, context, to_w):
+        """While placing a repeat: the centre the copies turn round (with the spots it snaps to),
+        or the step from the first in the row to the next."""
+        mid, at = self._rep_mid, self._rep_marker()
+        if self.repeat == 'ROUND':
+            _draw_points([to_w(q) for q in self._rep_spots], (*COL_HANDLE[:3], 0.7), 6.0)
+        _draw_dashed(context, [(to_w(mid), to_w(at))], COL_LINE_SOFT, 1.5)
+        _draw_points([to_w(at)], COL_FIRST, 10.0)
+        if self.snap_kind and self.snap_world is not None:
+            _draw_snap(self.snap_world, self.snap_kind)
+
+    def _draw_repeat_label(self, context):
+        """How many, beside the centre (or the next one in the row) while placing a repeat."""
+        px = self._to_px(context, self._pos(self._rep_marker(), 0.0))
+        if px is None:
+            return
+        n = self.repeat_count
+        text = f"× {n}" if self.repeat == 'ROUND' or self.repeat_rows < 2 else f"{n} × {self.repeat_rows}"
+        font = 0
+        blf.size(font, 15)
+        blf.color(font, 1, 1, 1, 1)
+        blf.enable(font, blf.SHADOW)
+        blf.shadow(font, 3, 0, 0, 0, 0.8)
+        blf.position(font, px.x + 12, px.y + 8, 0)
+        blf.draw(font, text)
+        blf.disable(font, blf.SHADOW)
 
     def _draw_mirror_line(self, context, plane):
         """The mirror line, dashed, through the first click (through the mouse before it, and
@@ -4235,6 +5118,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self._draw_lengths(context)
             if self.stage != 'EXTRUDE' or not self.pts:
                 return
+            if self.placing:
+                self._draw_repeat_label(context)
             base = self.ex_base
             tip = base + self.ex_normal * self.cur_height
             px = self._to_px(context, tip)
@@ -4623,6 +5508,7 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
             return True
         if len(self.outlines) > 1:  # a hole or extra piece deleted down to nothing: it goes
             del self.outlines[self.ring_i]
+            self.d["repeat"] = repeat_after_delete(self.d.get("repeat"), self.ring_i)
             self.ring_i = 0
             return True
         self.report({'WARNING'}, "A shape needs at least 3 points")
@@ -5057,6 +5943,12 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
         sub.active = props.wrap
         sub.prop(props, "wrap_method", text="")
         layout.prop(props, "fillet")
+        row = layout.row(align=True)
+        row.prop(props, "use_wall", text="", icon='MOD_SOLIDIFY')
+        sub = row.row(align=True)
+        sub.active = props.use_wall
+        sub.prop(props, "wall")
+        sub.prop(props, "floor")
         layout.prop(props, "output", text="")
         layout.prop(props, "bevel")
         row = layout.row()

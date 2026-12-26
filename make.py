@@ -116,6 +116,11 @@ def cmd_uitest():
     checks = [ln for ln in out.splitlines() if ln.startswith("UI_CHECK")]
     for line in checks:
         print(line)
+    # drawing errors are caught, so they can't break the viewport: here they fail the test
+    errors = sorted({ln for ln in out.splitlines() if re.match(r"Shape Draw [a-z ]*error:", ln)})
+    if errors:
+        print("\n".join(errors))
+        sys.exit(f"UI test failed: {len(errors)} drawing or text errors")
     if "UI_TEST_PASSED" not in out:
         sys.exit(f"UI test failed: {sum('FAIL' in c for c in checks)} of {len(checks)} checks")
     print(f"UI test passed: {len(checks)} checks")
