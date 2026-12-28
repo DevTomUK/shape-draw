@@ -1387,8 +1387,8 @@ cube = edit_cube()
 dg = bpy.context.evaluated_depsgraph_get
 hit = sd.cast(bpy.context, dg(), Vector((0.2, 0.1, 10)), Vector((0, 0, -1)))
 assert hit[0] and abs(hit[1].z - 1) < 1e-5 and hit[4].original is cube
-# another object in the way is hit too, unless it's in exactly the same place
-for z, name in ((0, cube.name), (3, "Lid")):
+# another object in the way is hit too, unless it's in the same place, give or take a rounding error
+for z, name in ((0, cube.name), (1e-6, cube.name), (0.001, "Lid"), (3, "Lid")):
     lid = bpy.data.objects.new("Lid", cube.data.copy())
     lid.location.z = z
     bpy.context.collection.objects.link(lid)

@@ -3017,8 +3017,9 @@ def cast(context, depsgraph, origin, direction):
         if loc is None:
             continue
         at = mw @ loc
-        if (at - origin).dot(direction) < best:
-            best = (at - origin).dot(direction)
+        far = (at - origin).dot(direction)
+        if far < best - (1e-6 * max(far, at.length) if hit[0] else 0.0):  # nearer by a rounding error isn't nearer
+            best = far
             hit = (True, at, (inv.to_3x3().transposed() @ nor).normalized(), idx, ob, mw.copy())
     return hit
 
