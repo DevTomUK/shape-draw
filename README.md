@@ -6,9 +6,9 @@ Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth 
 
 ![Drawing a bracket with curved edges, pulling it up, bevelling it and cutting a hole in its top](listing/clips/draw.gif)
 
-Every feature in under a minute and a half:
+Every feature in under two minutes:
 
-https://github.com/user-attachments/assets/2968c313-31de-46da-a6b2-63b8c3e36b8c
+https://github.com/user-attachments/assets/b27f22e3-4d66-4133-8ad5-ef5c2f3f7f8c
 
 ## Install
 
