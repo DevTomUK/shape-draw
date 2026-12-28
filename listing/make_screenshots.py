@@ -73,9 +73,10 @@ def clear_scene():
 
 def build(points, height, origin=(0, 0, 0), normal=(0, 0, 1), xaxis=(1, 0, 0), bevel=0.0,
           free_only=True, attach='OFF', target='', taper=1.0, symmetric=False, wrap=True, fillet=0.0,
-          rings=(), wall=0.0, floor=0.0, repeat=None):
+          rings=(), wall=0.0, floor=0.0, repeat=None, free_plane=False, resolution=24):
     """Run the operator's execute() as the redo panel would. `rings`: holes and other pieces.
-    `repeat`: the repeat_... settings, without the prefix, and mode (ROUND or ROW)."""
+    `repeat`: the repeat_... settings, without the prefix, and mode (ROUND or ROW).
+    `free_plane`: drawn on a plane of its own, not on a surface."""
     rep = {"mode": 'OFF', "count": 1, "offset": (1.0, 0.0), "rows": 1, "row_spacing": 1.0, "stagger": False,
            "centre": (0.0, 0.0), "angle": math.tau, "from": 0, "to": 1 + len(rings), **(repeat or {})}
     f = NS(points=[NS(**p) for p in points], rings=[NS(points=[NS(**p) for p in r]) for r in rings],
@@ -83,12 +84,14 @@ def build(points, height, origin=(0, 0, 0), normal=(0, 0, 1), xaxis=(1, 0, 0), b
            is_text=False, text="", text_font="", text_box=(0.0, 0.0, 0.0, 0.0),
            plane_origin=origin, plane_normal=normal,
            plane_xaxis=xaxis, height=height, output='MESH', bevel=bevel, bevel_segments=3,
-           bevel_free_only=free_only, resolution=24, attach=attach, target=target,
+           bevel_free_only=free_only, resolution=resolution, attach=attach, target=target,
            taper=taper, symmetric=symmetric, wrap=wrap, wrap_detail=40, fillet=fillet, fillet_segments=5,
            use_wall=wall > 0, wall=wall, floor=floor, repeat=rep.pop("mode"),
+           free_plane=free_plane, edit_attach='AUTO',
            **{f"repeat_{k}": v for k, v in rep.items()},
            report=lambda lvl, msg: print("REPORT", lvl, msg))
     f._repeat = lambda n: sd.VIEW3D_OT_shape_draw._repeat(f, n)
+    f._into_mesh = lambda *a: sd.VIEW3D_OT_shape_draw._into_mesh(f, *a)  # (in Edit Mode)
     win, area, region = ui()
     with bpy.context.temp_override(window=win, area=area, region=region):
         sd.VIEW3D_OT_shape_draw.execute(f, bpy.context)
@@ -143,7 +146,8 @@ class Overlay:
                         rep_typed="", repeat='OFF', repeat_count=6, repeat_offset=(1.0, 0.0), repeat_rows=1,
                         repeat_row_spacing=1.0, repeat_stagger=False, repeat_centre=(0.0, 0.0),
                         repeat_angle=math.tau, snap_world=None, _rep_cache=None, _rep_quick=False, _rep_moves=[],
-                        ex_base=None, ex_normal=None)
+                        ex_base=None, ex_normal=None, editing=False, edit_attach='AUTO', free_plane=False,
+                        sharp=False)
         for k, v in {**defaults, **state}.items():
             setattr(s, k, v)
         if s.plane is not None and s.hover_plane is None:

@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "clips")
 FRAMES = os.path.join(HERE, "_clip_frames")
-ORDER = ["draw", "shapes", "holes", "repeat", "hollow", "mirror", "text", "wrap"]
+ORDER = ["draw", "shapes", "holes", "repeat", "hollow", "mirror", "text", "wrap", "angle", "edit"]
 FPS = 30
 GIF_WIDTH = 960
 
@@ -43,7 +43,7 @@ def capture(names):
     import gpu
     from bpy_extras import view3d_utils
     from gpu_extras.batch import batch_for_shader
-    from mathutils import Vector
+    from mathutils import Euler, Vector
 
     sys.path.insert(0, HERE)
     import make_screenshots as ms
@@ -159,11 +159,24 @@ def capture(names):
                     each(xy, t)
             add(fr)
 
+    def edit_mode(on):
+        """In or out of Edit Mode, with the tool picked there too."""
+        ob = bpy.context.view_layer.objects.active
+        if ob is None or (ob.mode == 'EDIT') == on:
+            return
+        win, area, region = ms.ui()
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.object.mode_set(mode='EDIT' if on else 'OBJECT')
+            if on:
+                bpy.ops.wm.tool_set_by_id(name="shape_draw.edit_tool")
+
     def start(view_at, dist, rot, **show):
         """A fresh scene: no objects, the overlay showing `show`, the camera set."""
         def fr():
             ms.OVERLAY.hide()
             cursor["xy"] = None
+            edit_mode(False)
+            ms.ui()[1].spaces.active.overlay.show_cursor = False
             ms.clear_scene()
             settings.mirror = 'OFF'
             if "setup" in show:
@@ -230,9 +243,10 @@ def capture(names):
             add(lambda: cursor.update(down=True))
         return placed
 
-    def extrude(points, plane, h1, n=16, h0=0.0, rings=(), taper=(1.0, 1.0), hold=0, aside=(1.6, -1.2)):
+    def extrude(points, plane, h1, n=16, h0=0.0, rings=(), taper=(1.0, 1.0), hold=0, aside=(1.6, -1.2), also=None):
         """Pull up (the preview): every outline in `rings` goes up with `points` (a list, or a
-        function giving it when the frame is shown, for a shape the wheel has changed)."""
+        function giving it when the frame is shown, for a shape the wheel has changed). `also`
+        is called with how far through it is, 0 to 1."""
         for f in range(1, n + 1):
             def fr(t=ease(f / n)):
                 pts = points() if callable(points) else points
@@ -244,6 +258,8 @@ def capture(names):
                       cur_taper=taper[0] + (taper[1] - taper[0]) * t, hover=None, q_anchor=None,
                       closing=False, lmb_down=False)
                 ms.OVERLAY.place_arrow()
+                if also:
+                    also(t)
             add(fr, hold if f == n else 0)
 
     def back_to_draw(mode, rings):
@@ -686,8 +702,186 @@ def capture(names):
                                             bevel=0.025, free_only=True), GREEN), 8)
         orbit(at2, 6.2, 5.8, rot2, (1.1, 0, -0.35), 30, hold=20)
 
+    def clip_angle():
+        """Draw On: a star cut right through a ball from the view, a panel on the 3D cursor's slant."""
+        def facing(rot, at=(0, 0, 0)):
+            turn = Euler(rot).to_matrix()
+            return Vector(at), turn.col[2].copy(), turn.col[0].copy()
+
+        def between(a, b, t):
+            return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+        settings.star_points, settings.star_inner = 5, 0.5
+        at, r0, r1, r2 = (0.0, 0.0, 0.0), (1.25, 0, -0.5), (1.05, 0, 0.35), (0.95, 0, 1.15)
+        start(at, 6.4, r0, setup=lambda: ms.ball("Ball", 1.5, (0, 0, 0)).select_set(True),
+              hover_plane=facing(r0), hover=(0.0, 0.0))
+        say("Draw On: View. The grid faces you")
+        for f in range(31):
+            def turn(t=ease(f / 30)):
+                rot = between(r0, r1, t)
+                ms.view(at, 6.4, rot)
+                xy = lerp((-1.0, -1.25), (-1.2, -1.0), t)
+                cursor.update(xy=xy, plane=facing(rot), down=False)
+                state(hover_plane=facing(rot), hover=xy)
+            add(turn, 6 if f == 30 else 0)
+        plane = facing(r1)
+        say("Attach: Cut, into the selected object")
+        overlay(plane=plane, mode='STAR', attach='CUT', free_plane=True, locked_target="Ball")
+        star = radial('STAR', (0.0, 0.0), 0.95, math.pi / 2, plane, (-1.2, -1.0))
+        wait(4)
+        say("Both ways, and turn the view as you pull", "B")
+        add(lambda: state(cur_symmetric=True))
+        extrude(star, plane, 2.0, n=34, hold=10, aside=(1.9, -1.1),
+                also=lambda t: ms.view(at, 6.4 + 0.8 * t, between(r1, r2, t)))
+        build_now(lambda: ms.build(sd.radial_shape('STAR', (0.0, 0.0), 0.95, math.pi / 2, settings), 2.0,
+                                   origin=plane[0], normal=plane[1], xaxis=plane[2], attach='CUT', target="Ball",
+                                   symmetric=True, free_plane=True), 8)
+        say("Cut right through, from any side")
+        orbit(at, 7.2, 6.2, r2, r1, 26, hold=20)
+
+        # a panel on a post, drawn on the slant of the 3D cursor
+        top, lean = Vector((0, 0, 2.0)), 0.75
+        at2, rot = (0.0, 0.0, 1.35), (1.12, 0, 0.55)
+
+        def slant(t=1.0, up=0.0):
+            o, n, x = facing((lean * t, 0, 0), top)
+            return o + n * up, n, x
+
+        def post():
+            grey = (0.32, 0.42, 0.55)
+            for r, h in ((0.75, 0.14), (0.13, 2.02)):
+                ms.paint(ms.build(ms.circle(0, 0, r), h, bevel=0.03, free_only=True), grey)
+            bpy.ops.object.select_all(action='DESELECT')
+            bpy.context.scene.cursor.location, bpy.context.scene.cursor.rotation_euler = top, (0, 0, 0)
+            ms.ui()[1].spaces.active.overlay.show_cursor = True
+        start(at2, 8.0, rot, setup=post, hover_plane=slant(0.0), hover=(-1.5, -1.0))
+        say("Draw On: 3D Cursor")
+        add(lambda: cursor.update(xy=(-1.5, -1.0), plane=slant(0.0), down=False), 14)
+        say("Turn the cursor to any angle")
+        for f in range(1, 21):
+            def tip(t=ease(f / 20)):
+                bpy.context.scene.cursor.rotation_euler = (lean * t, 0, 0)
+                cursor.update(plane=slant(t))
+                state(hover_plane=slant(t))
+            add(tip, 6 if f == 20 else 0)
+        say("Then draw on its slant")
+        settings.corner_radius = 0.15
+        a, b = (-1.5, -1.0), (1.5, 1.0)
+        overlay(plane=slant(), mode='ROUNDED', free_plane=True)
+        drag_box('ROUNDED', a, b, slant(), (-1.9, -1.3), n=14)
+        panel = sd.box_shape('ROUNDED', a, b, settings)
+        extrude(panel, slant(), 0.15, n=10, hold=4, aside=(1.9, -0.8))
+
+        def make_panel():
+            o, n, x = slant()
+            ms.paint(ms.build(panel, 0.15, origin=o, normal=n, xaxis=x, bevel=0.03, free_only=False,
+                              free_plane=True), (0.80, 0.82, 0.86))
+            ms.ui()[1].spaces.active.overlay.show_cursor = False
+        build_now(make_panel, 6)
+        say("Snap grid and shapes follow the slant")
+        face = slant(up=0.15)
+        overlay(plane=face, mode='RECT')
+        cell_a, cell_b = (-1.36, -0.86), (-0.74, -0.34)
+        drag_box('RECT', cell_a, cell_b, face, (-1.9, -1.3), n=8)
+        cell = sd.box_shape('RECT', cell_a, cell_b, settings)
+        extrude(cell, face, 0.05, n=4, hold=2, aside=(0.6, -0.5))
+        say("Repeat it: a solar panel", "R")
+        repeat_on('ROW', cell, face, [], (0, None), 0.05, ((-0.7, -0.7), (-0.35, -0.6)), n=8, hold=4, repeat_count=4)
+        steps("repeat_rows", (2, 3), hold=5)
+        build_now(lambda: ms.paint(ms.build(cell, 0.05, origin=face[0], normal=face[1], xaxis=face[2], bevel=0.015,
+                                            free_only=True, repeat={"mode": 'ROW', "count": 4, "offset": (0.7, 0.0),
+                                                                    "rows": 3, "row_spacing": 0.6}),
+                                   (0.16, 0.28, 0.62)), 6)
+        say("Draw at any angle")
+        orbit(at2, 8.0, 7.2, rot, (1.0, 0, -0.3), 28, hold=32)
+
+    def clip_edit():
+        """Edit Mode: push in to cut, pull out to join, and carry on with the new faces."""
+        import bmesh
+        size, high = (4.4, 2.6), 1.5
+        x1, y1 = size[0] / 2, size[1] / 2
+        top = (Vector((0, 0, high)), Vector((0, 0, 1)), Vector((1, 0, 0)))
+        front = (Vector((0, -y1, 0)), Vector((0, -1, 0)), Vector((1, 0, 0)))  # local y is world up
+        top_face = [Vector((x, y, high)) for x, y in ((-x1, -y1), (x1, -y1), (x1, y1), (-x1, y1))]
+        front_face = [Vector((x, -y1, z)) for x, z in ((-x1, 0), (x1, 0), (x1, high), (-x1, high))]
+        at, rot = (0.0, -0.1, 0.8), (0.98, 0, 0.42)
+        settings.corner_radius = 0.3
+        settings.star_points, settings.star_inner = 5, 0.5
+        kept = {}
+
+        def block():
+            b = ms.box("Block", (*size, high), (0, 0, high / 2))
+            b.active_material = ms.material("Ball", (0.32, 0.42, 0.55))
+            bpy.context.view_layer.objects.active = b
+            b.select_set(True)
+            bpy.context.scene.tool_settings.mesh_select_mode = (False, False, True)
+            edit_mode(True)
+
+        def into(points, h, plane):
+            """The real thing, straight into the mesh being edited."""
+            def fr():
+                ms.OVERLAY.hide()
+                cursor["xy"] = None
+                ms.build(points, h, origin=plane[0], normal=plane[1], xaxis=plane[2], target="Block",
+                         resolution=12)
+            return fr
+
+        def on(plane, face, mode):
+            overlay(plane=plane, locked_face=face, locked_target="Block", mode=mode, editing=True)
+        start(at, 8.4, rot, setup=block, plane=top, locked_face=top_face, locked_target="Block", mode='ROUNDED',
+              editing=True)
+        say("In Edit Mode: draw on the mesh")
+        wait(8)
+        a, b = (-1.75, -0.8), (0.35, 0.8)
+        drag_box('ROUNDED', a, b, top, (-2.6, -1.5), n=12)
+        pocket = sd.box_shape('ROUNDED', a, b, settings)
+        say("Push in to cut")
+        extrude(pocket, top, -0.8, n=14, hold=8, aside=(1.4, -0.6))
+        add(into(pocket, -0.8, top), 14)
+        say("Pull out to join")
+        on(top, top_face, 'CIRCLE')
+        c, r = (1.3, 0.0), 0.6
+        boss = radial('CIRCLE', c, r, 0.0, top, (0.4, -1.1), n=10)()
+        extrude(boss, top, 0.75, n=14, hold=6, aside=(1.0, -0.8))
+        add(into(boss, 0.75, top), 14)
+
+        def shaped(inset, push):
+            """The boss's top, inset and pushed down (from the mesh as it was, each frame)."""
+            me = bpy.data.objects["Block"].data
+            bm = bmesh.from_edit_mesh(me)
+            if "mesh" not in kept:
+                kept["mesh"] = bpy.data.meshes.new("kept")
+                bm.to_mesh(kept["mesh"])
+            bm.clear()
+            bm.from_mesh(kept["mesh"])
+            for f in bm.faces:
+                f.select_set(False)
+            cap = max(bm.faces, key=lambda f: f.calc_center_median().z)
+            if inset:
+                bmesh.ops.inset_region(bm, faces=[cap], thickness=inset, use_even_offset=True)
+            if push:
+                out = bmesh.ops.extrude_face_region(bm, geom=[cap])["geom"]
+                bmesh.ops.delete(bm, geom=[cap], context='FACES_ONLY')
+                bmesh.ops.translate(bm, vec=(0, 0, -push), verts=[v for v in out if isinstance(v, bmesh.types.BMVert)])
+                cap = next(g for g in out if isinstance(g, bmesh.types.BMFace))
+            cap.select_set(True)
+            bmesh.update_edit_mesh(me, loop_triangles=True, destructive=True)
+        say("Then carry on: inset", "I")
+        for f in range(11):
+            add(lambda t=ease(f / 10): shaped(0.14 * t, 0.0), 4 if f == 10 else 0)
+        say("and extrude", "E")
+        for f in range(1, 13):
+            add(lambda t=ease(f / 12): shaped(0.14, 0.55 * t), 10 if f == 12 else 0)
+        say("Any shape, on any face")
+        on(front, front_face, 'STAR')
+        star = radial('STAR', (-0.7, 0.68), 0.5, math.pi / 2, front, (-1.6, -0.2), n=10, r0=0.08)()
+        extrude(star, front, -0.25, n=8, hold=5, aside=(0.9, -0.4))
+        add(into(star, -0.25, front), 10)
+        say("All one mesh, still in Edit Mode")
+        orbit(at, 8.4, 7.4, rot, (0.86, 0, -0.35), 44)
+
     makers = {"draw": clip_draw, "shapes": clip_shapes, "holes": clip_holes, "repeat": clip_repeat,
-              "hollow": clip_hollow, "mirror": clip_mirror, "text": clip_text, "wrap": clip_wrap}
+              "hollow": clip_hollow, "mirror": clip_mirror, "text": clip_text, "wrap": clip_wrap, "angle": clip_angle,
+              "edit": clip_edit}
 
     # -- capture loop ----------------------------------------------------------
     queue = list(names)
@@ -775,7 +969,8 @@ def encode(listing, out, width=1920):
             runs.append((d, [n]))
     at = 1
     for k, (d, ns) in enumerate(runs):
-        st = strips.new_image(name=f"clip{k}", filepath=os.path.join(d, ns[0]), channel=1 + k % 2, frame_start=at)
+        st = strips.new_image(name=f"clip{k}", filepath=os.path.join(d, ns[0]), channel=1 + k % 2, frame_start=at,
+                              fit_method='FIT')  # the whole picture, at any width (the default crops it)
         for n in ns[1:]:
             st.elements.append(n)
         at += len(ns)
@@ -786,8 +981,8 @@ def encode(listing, out, width=1920):
     im.file_format = 'FFMPEG'
     ff = sc.render.ffmpeg
     ff.format, ff.codec = 'MPEG4', 'H264'
-    ff.constant_rate_factor = 'HIGH' if width >= 1920 else 'LOW'  # the small one has to stay under 10 MB
-    ff.ffmpeg_preset = 'GOOD'
+    ff.constant_rate_factor = 'HIGH' if width >= 1920 else 'VERYLOW'  # the small one has to stay under 10 MB
+    ff.ffmpeg_preset = 'GOOD' if width >= 1920 else 'BEST'
     ff.audio_codec = 'NONE'
     sc.render.use_file_extension = False
     sc.render.filepath = out
@@ -874,8 +1069,8 @@ def main():
     from make import find_blender
     blender = find_blender()
     names = [n for n in sys.argv[1:] if n in ORDER] or ORDER
-    # two Blenders share the capturing; then the GIFs and videos are made a few at a time
-    groups = [g for g in (names[::2], names[1::2]) if g]
+    # three Blenders share the capturing; then the GIFs and videos are made a few at a time
+    groups = [g for g in (names[k::3] for k in range(3)) if g]
     runs = [subprocess.Popen([blender, "--factory-startup", "--window-geometry", "0", "0", "1920", "1080",
                               "--python", os.path.abspath(__file__)], stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (in progress)
+## 0.6.0
 
 - Edit Mode: Draw Shape is in Edit Mode's toolbar too (and in its Add menu), and the shape goes
   straight into the mesh you're editing. Pull it out of the mesh to join it on, push it in to cut.

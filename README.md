@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/DevTomUK/shape-draw/actions/workflows/ci.yml/badge.svg)](https://github.com/DevTomUK/shape-draw/actions/workflows/ci.yml)
 
-Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth curves, then pull it up into a solid mesh in one go. Cut holes in it, add more pieces, repeat them in a ring or a grid, hollow it out, mirror it as you draw, or spell out text.
+Draw the outline of a shape in Blender's 3D View, with sharp corners and smooth curves, then pull it up into a solid mesh in one go. Cut holes in it, add more pieces, repeat them in a ring or a grid, hollow it out, mirror it as you draw, or spell out text. It works in Object Mode, and in Edit Mode the shape goes straight into the mesh you're editing.
 
 ![Drawing a bracket with curved edges, pulling it up, bevelling it and cutting a hole in its top](listing/clips/draw.gif)
 
@@ -71,6 +71,8 @@ Points snap to the corners, edge middles and edges of the face you're drawing on
 The **Mesh** setting in the tool header (**In Edit Mode** in the redo panel) can also be fixed to **Join**, **Cut** or **Separate**, which adds the shape as a part of its own. A shape drawn off the mesh is always separate, unless you pick Join or Cut.
 
 Everything on this page works there, apart from **Edit Outline** and curve output: once it's in the mesh, it's just mesh. Before the first click only **Q** changes the shape, so E, R, P, C and M keep their Edit Mode jobs. A mesh with shape keys can't be cut or joined without breaking them, so shapes are added to it as separate parts.
+
+![Edit Mode: a rounded shape pushed into a block to cut a pocket, a circle pulled out to join on, its top inset and extruded into a cup, and a star cut into the front](listing/clips/edit.gif)
 
 ### Holes and pieces
 
@@ -158,6 +160,8 @@ Click a face of another object to start the shape on that face. Then use **Attac
 For a front or side drawing, pick View and press numpad 1 or 3 first. To draw at an angle of your own, turn the 3D cursor (in the sidebar's View tab), or use the Cursor tool with its Orientation set to Geometry to lay it on a face.
 
 On anything but Surface, **Attach** works with the selected object, so a cut can go right through it from any side, either way or (with B) both ways at once. In Edit Mode it's the mesh you're editing: push to cut, pull to join.
+
+![Draw On: a star drawn on a plane facing the view and cut right through a ball, then a solar panel drawn on the slant of the 3D cursor](listing/clips/angle.gif)
 
 Tool settings (header or N panel): shape and its options (and the words and font for Text), grid step and snapping, snapping to geometry, Lock to Axis, Mirror, Hollow (with Wall and Floor), Draw On, Attach, Surface Material, Wrap to Surface, Base Fillet.
 
