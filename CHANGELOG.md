@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1
+
+- Shift+A > Draw Shape starts drawing, in Object Mode and Edit Mode. It only said "A shape needs at
+  least 3 points" (the Add menu at the top did start it). Edit Outline in the right-click menu opens
+  the outline too, where it did nothing.
+- Started from a menu, the search or a shortcut of your own, the Draw Shape tool is picked as well, so
+  its settings show along the top while you draw, and the shape is made with them. Before, they only
+  showed after picking the tool in the toolbar (reported by aussiemike1964-blip on GitHub).
+- Q always opens the shapes while drawing. Without the tool picked, it opened Blender's Quick Favorites,
+  or the menu of another add-on that uses Q.
+
 ## 0.6.0
 
 - Edit Mode: Draw Shape is in Edit Mode's toolbar too (and in its Add menu), and the shape goes

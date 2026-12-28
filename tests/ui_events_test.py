@@ -51,8 +51,10 @@ def px(x, y, z=0.0):
 
 def ev(t, v, xy, **mods):
     win = ui()[0]
-    # Simulated key events can pick up the real cursor, so put it where the test is pointing.
-    win.cursor_warp(xy[0], xy[1])
+    # Simulated key events can pick up the real cursor, so put it where the test is pointing (not
+    # with UI_BEHIND set, for a window kept behind the others: the real mouse is left alone).
+    if not os.environ.get("UI_BEHIND"):
+        win.cursor_warp(xy[0], xy[1])
     win.event_simulate(type=t, value=v, x=xy[0], y=xy[1], **mods)
 
 
@@ -491,7 +493,7 @@ def switch_start():
 
 def switch_pick():
     check("menu: rectangle started", modal_ops() == ['VIEW3D_OT_shape_draw'], modal_ops())
-    key('Q', px(9, 6))                       # passes through to the tool's Q: the shapes menu
+    key('Q', px(9, 6))                       # the shapes menu
     state["q_modal"] = modal_ops()
 
 
@@ -518,6 +520,106 @@ def switch_check():
     d = sd.load_outline(ob) if ob else None
     check("menu: switched to a hexagon mid-draw", d is not None and len(d["points"]) == 6
           and not any(q["smooth"] for q in d["points"]), d and len(d["points"]))
+
+
+def add_menu_open(mode='OBJECT'):
+    """Start from the Add menu with Blender's own Select Box in use, and another add-on on Q."""
+    win, area, region = ui()
+    bpy.context.scene.shape_draw.mode = 'OUTLINE'
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        if mode == 'EDIT':
+            bpy.ops.mesh.primitive_cube_add(size=1, location=(-9, 9, 0), enter_editmode=True)
+            state["cube"] = bpy.context.active_object.name
+        else:
+            tool_props().attach = 'PARENT'
+        bpy.ops.wm.tool_set_by_id(name="builtin.select_box")
+    if "other_q" not in state:
+        keys = bpy.context.window_manager.keyconfigs.addon.keymaps.new(name="3D View", space_type='VIEW_3D')
+        state["other_q"] = keys, keys.keymap_items.new("wm.call_menu", 'Q', 'PRESS')
+        state["other_q"][1].properties.name = "VIEW3D_MT_object"
+    move(px(9, 6))
+    key('A', px(9, 6), shift=True)
+
+
+def add_menu_pick():
+    key('END', px(9, 6))  # the last one
+    key('RET', px(9, 6))
+
+
+def add_menu_started():
+    ops = [o for o in ui()[0].modal_operators if o.bl_idname == 'VIEW3D_OT_shape_draw']
+    tool = bpy.context.workspace.tools.from_space_view3d_mode(bpy.context.mode).idname
+    check(f"add menu: drawing with our tool ({bpy.context.mode})", len(ops) == 1 and tool.startswith("shape_draw."), (modal_ops(), tool))
+    if bpy.context.mode == 'OBJECT':
+        check("add menu: with the tool's settings", bool(ops) and ops[0].properties.attach == 'PARENT', ops and ops[0].properties.attach)
+    key('Q', px(9, 6))
+
+
+def add_menu_shape():
+    key('S', px(9, 6))  # Slot, by its underlined letter
+
+
+def add_menu_check():
+    now = bpy.context.scene.shape_draw.mode
+    check(f"add menu: Q gives the shapes ({bpy.context.mode})", now == 'SLOT' and modal_ops() == ['VIEW3D_OT_shape_draw'], (now, modal_ops()))
+    key('ESC', px(9, 6))
+
+
+def add_menu_edit_open():
+    check("add menu: Esc stops it", not modal_ops(), modal_ops())
+    state["was_active"] = bpy.context.view_layer.objects.active
+    add_menu_open('EDIT')
+
+
+def add_menu_end():
+    win, area, region = ui()
+    keys, item = state.pop("other_q")
+    keys.keymap_items.remove(item)
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.wm.tool_set_by_id(name="shape_draw.tool")
+    tool_props().attach = 'OFF'
+    bpy.data.objects.remove(bpy.data.objects[state["cube"]], do_unlink=True)
+    bpy.context.view_layer.objects.active = state["was_active"]
+    bpy.context.scene.shape_draw.mode = 'OUTLINE'
+    check("add menu: nothing made", not new_objects() and not modal_ops(), modal_ops())
+
+
+def add_menu_rect():
+    """An outline to edit, from Blender's own menus."""
+    bpy.context.scene.shape_draw.mode = 'RECT'
+    drag(px(8, 6), px(9, 7))
+    type_text("1", px(9, 7))
+    key('RET', px(9, 7))
+
+
+def add_menu_outline(name="VIEW3D_MT_object"):
+    win, area, region = ui()
+    move(px(9, 6))
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.wm.call_menu(name=name)
+
+
+def add_menu_outline_check():
+    check("object menu: Edit Outline opens it", modal_ops() == ['VIEW3D_OT_shape_draw_edit'], modal_ops())
+    key('ESC', px(9, 6))
+
+
+def add_menu_outline2():
+    add_menu_outline("VIEW3D_MT_object_context_menu")
+
+
+def add_menu_outline2_check():
+    check("right-click menu: Edit Outline opens it", modal_ops() == ['VIEW3D_OT_shape_draw_edit'], modal_ops())
+    key('ESC', px(9, 6))
+
+
+def add_menu_gone():
+    for ob in new_objects():
+        bpy.data.objects.remove(ob, do_unlink=True)
+    new_objects()
+    bpy.context.view_layer.objects.active = state["was_active"]
+    bpy.context.scene.shape_draw.mode = 'OUTLINE'
 
 
 def taper_step():
@@ -1492,7 +1594,11 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          circle_typed, circle_check, make_block, parent_check, cut_check, join_check, curve_check,
          edit_open_check, edit_check, undo_check, esc_step, esc_check, cut_edit_check, cut_hidden_again, face_hover, face_hover_check, units_mm, units_check,
          gear_wheel, gear_check, switch_start, switch_pick, switch_menu_closed, switch_pick2,
-         switch_check, taper_step, taper_check, wall_step, wall_check, repeat_round_step, repeat_round_check,
+         switch_check, add_menu_open, add_menu_pick, add_menu_started, add_menu_shape, add_menu_check,
+         add_menu_edit_open, add_menu_pick, add_menu_started, add_menu_shape, add_menu_check, add_menu_end,
+         add_menu_rect, add_menu_outline, add_menu_pick, add_menu_outline_check,
+         add_menu_outline2, add_menu_pick, add_menu_outline2_check, add_menu_gone,
+         taper_step, taper_check, wall_step, wall_check, repeat_round_step, repeat_round_check,
          repeat_row_step, repeat_row_check, repeat_off_step, repeat_off_check, repeat_redo_check, snap_setup, snap_hover_check, snap_check, fillet_step,
          fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
          fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, mat_draw, mat_check, mirror_key, mirror_key_check,

@@ -1609,7 +1609,7 @@ class Camera:
 
 
 class Hand:
-    """The drawing operator, driven by hand: every method of it is the real one but the last (_finish)."""
+    """The drawing operator, driven by hand: every method of it is the real one but the last two."""
     def __init__(self, camera, **props):
         rna = bpy.ops.view3d.shape_draw.get_rna_type().properties
         for q in rna:
@@ -1631,6 +1631,9 @@ class Hand:
 
     def report(self, _kind, text):
         self.said.append(text)
+
+    def _take_up_tool(self, context):
+        pass  # (no toolbar without a window: ui_events_test.py tries it)
 
     def _finish(self, context):
         self._cleanup(context)

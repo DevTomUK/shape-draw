@@ -53,7 +53,7 @@ Edit Outline (E over a shape with the tool active, the tool header, or the Objec
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 6, 0),
+    "version": (0, 6, 1),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -4827,6 +4827,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if context.space_data.type != 'VIEW_3D':
             return {'CANCELLED'}
         self.editing = context.mode == 'EDIT_MESH'
+        self._take_up_tool(context)
         self.pts = []
         self.rings_done = []  # outlines already closed, when adding holes / pieces (H)
         self.mirror_at = None     # where the mirror line runs through (the first click)
@@ -4894,6 +4895,24 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             self.hover, self.hover_plane = self._hover_point(context, event)
         context.area.tag_redraw()
         return {'RUNNING_MODAL'}
+
+    def _take_up_tool(self, context):
+        """Started from the Add menu, the search or a shortcut, make Draw Shape the tool in use: its
+        settings show in the header, and they're what the shape is drawn with, as when it's started
+        by a click with the tool."""
+        name = next(t.bl_idname for t in (ShapeDrawTool, ShapeDrawEditTool) if t.bl_context_mode == context.mode)
+        in_use = context.workspace.tools.from_space_view3d_mode
+        tool = in_use(context.mode, create=False)
+        if tool is None or tool.idname != name:
+            bpy.ops.wm.tool_set_by_id(name=name)
+            tool = in_use(context.mode, create=False)
+            if tool is None or tool.idname != name:
+                return
+        settings = tool.operator_properties(VIEW3D_OT_shape_draw.bl_idname)
+        for p in settings.bl_rna.properties.keys():
+            # (what's only left from the last shape drawn doesn't count as set)
+            if p != 'rna_type' and settings.is_property_set(p) and not self.properties.is_property_set(p):
+                setattr(self, p, getattr(settings, p))
 
     def _mirror_now(self, context):
         """(axis, point on the line) while mirroring, else None."""
@@ -5348,7 +5367,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
         typing_len = self.stage == 'DRAW' and bool(self.len_typed)
         if self.stage == 'DRAW' and t == 'Q' and v == 'PRESS' and not typing_len and not self.lmb_down:
-            return {'PASS_THROUGH'}  # the tool's Q opens the shapes menu
+            # (not left to the tool's Q: it's only there while that's the tool in use)
+            bpy.ops.wm.call_menu(name=VIEW3D_MT_shape_draw_shapes.bl_idname)
+            return {'RUNNING_MODAL'}
         if t in NAV_EVENTS or (t.startswith('NUMPAD_') and self.stage == 'DRAW'
                                and t != 'NUMPAD_ENTER' and not (typing_len and t in NUM_KEYS)):
             return {'PASS_THROUGH'}
@@ -6890,8 +6911,16 @@ class ShapeDrawEditTool(bpy.types.WorkSpaceTool):
         tool_settings(context, layout, tool)
 
 
+def started(layout):
+    """Where to put a menu item that starts something with the mouse: some of Blender's menus would run
+    it there and then instead (in a layout of its own, or the items after it would change too)."""
+    col = layout.column()
+    col.operator_context = 'INVOKE_REGION_WIN'
+    return col
+
+
 def menu_add(self, context):
-    self.layout.operator(VIEW3D_OT_shape_draw.bl_idname, text="Draw Shape", icon='CURVE_BEZCURVE')
+    started(self.layout).operator(VIEW3D_OT_shape_draw.bl_idname, text="Draw Shape", icon='CURVE_BEZCURVE')
 
 
 def menu_add_edit(self, context):
@@ -6903,7 +6932,7 @@ def menu_add_edit(self, context):
 def menu_edit(self, context):
     if outline_owner(context.active_object) is not None:
         self.layout.separator()
-        self.layout.operator(VIEW3D_OT_shape_draw_edit.bl_idname, icon='CURVE_BEZCURVE')
+        started(self.layout).operator(VIEW3D_OT_shape_draw_edit.bl_idname, icon='CURVE_BEZCURVE')
 
 
 _classes = (ShapeDrawSettings, ShapeDrawPoint, ShapeDrawRing, VIEW3D_OT_shape_draw, VIEW3D_OT_shape_draw_edit,
