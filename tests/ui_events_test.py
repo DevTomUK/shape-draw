@@ -136,7 +136,7 @@ def setup():
     with bpy.context.temp_override(window=win, area=area, region=region):
         bpy.ops.wm.tool_set_by_id(name="shape_draw.tool")
     s = bpy.context.scene.shape_draw
-    s.use_snap, s.snap_step, s.on_surface = True, 0.25, True
+    s.use_snap, s.snap_step, s.draw_on = True, 0.25, 'SURFACE'
     state["names"] = set()
 
 
@@ -358,6 +358,8 @@ def edit_check():
     check("edit: height 2", abs(box.dimensions.z - 2.0) < 1e-3, dims(box))
     check("edit: dragged corner at x = 2", any(abs(q["co"][0] - 2.0) < 1e-3 for q in pts),
           [q["co"] for q in pts])
+    check("edit: it can be edited again", box[sd.OUTLINE_KEY]["verts"] == len(box.data.vertices),
+          (box[sd.OUTLINE_KEY]["verts"], len(box.data.vertices)))
     state["edited_dims"] = dims(box)
     # undo the whole edit in one step
     c = px(0, 0)
@@ -1148,6 +1150,314 @@ def text_redo_check():
     state["names"] = {o.name for o in bpy.data.objects}
 
 
+def mesh_now(ob):
+    """(volume, closed, picked faces) of the mesh being edited."""
+    import bmesh
+    bm = bmesh.from_edit_mesh(ob.data)
+    return (round(bm.calc_volume(signed=True), 3), all(len(e.link_faces) == 2 for e in bm.edges),
+            sum(f.select for f in bm.faces))
+
+
+def alt_draw():
+    """Click, drag a curve, then hold Alt for the next click: a sharp corner there."""
+    for ob in bpy.data.objects:
+        ob.hide_set(True)
+    bpy.context.scene.shape_draw.mode, bpy.context.scene.shape_draw.mirror = 'OUTLINE', 'OFF'  # (left on by the mirror steps)
+    tool_props().output = 'MESH'
+    new_objects()
+    click(px(0, 0))
+    drag(px(2, 0), px(3, 0))
+    move(px(2, 2))
+    ev('LEFT_ALT', 'PRESS', px(2, 2), alt=True)
+
+
+def alt_preview_check():
+    check("alt: still drawing", modal_ops() == ['VIEW3D_OT_shape_draw'], modal_ops())
+    c = px(2, 2)
+    ev('LEFTMOUSE', 'PRESS', c, alt=True)
+    ev('LEFTMOUSE', 'RELEASE', c, alt=True)
+    ev('LEFT_ALT', 'RELEASE', c)
+    move(px(0, 2))
+    click(px(0, 2))
+    key('RET', px(0, 2))
+    type_text(".5", px(0, 2))
+    key('RET', px(0, 2))
+
+
+def alt_check():
+    made = new_objects()
+    d = sd.load_outline(made[0]) if made else None
+    q = d["points"][1] if d else None
+    check("alt: the curve ends in a sharp corner, straight on from there",
+          bool(q) and len(d["points"]) == 4 and not q["smooth"] and sd._same(q["h_out"], q["co"])
+          and not sd._same(q["h_in"], q["co"]), q)
+    for ob in made:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    for ob in bpy.data.objects:
+        ob.hide_set(False)
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def edit_mode_setup():
+    """A cube open in Edit Mode, with Edit Mode's own Draw Shape tool."""
+    win, area, region = ui()
+    state["kept"] = {o.name: o.hide_get() for o in bpy.data.objects}
+    for o in bpy.data.objects:
+        o.hide_set(True)
+    bpy.context.scene.shape_draw.mode = 'RECT'  # (before the undo steps: they put it back too)
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        state["cube"] = bpy.context.active_object.name
+        bpy.ops.ed.undo_push(message="Add Cube")  # the steps adding it and pressing Tab make by hand
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.ed.undo_push(message="Toggle Edit Mode")
+        bpy.ops.wm.tool_set_by_id(name="shape_draw.edit_tool")
+    state["names"] = {o.name for o in bpy.data.objects}
+    move(px(0.1, 0.1, 1))
+    move(px(0.0, 0.0, 1))
+
+
+def edit_mode_hover():
+    face = sd._IDLE.hover_face
+    check("edit mode: the face lights up before the first click",
+          face is not None and all(abs(v.z - 1) < 1e-5 for v in face), face)
+    a = px(-0.5, -0.5, 1)
+    drag(a, px(0.5, 0.5, 1))
+    type_text("-.5", a)
+
+
+def edit_mode_cut_header():
+    text = (sd.VIEW3D_OT_shape_draw.bl_idname, modal_ops())
+    check("edit mode: pushing in", modal_ops() == ['VIEW3D_OT_shape_draw'], text)
+    key('RET', px(0, 0, 1))
+
+
+def edit_mode_cut_check():
+    cube = bpy.data.objects[state["cube"]]
+    got = mesh_now(cube) if bpy.context.mode == 'EDIT_MESH' else None
+    check("edit mode: pushed in, it cuts the mesh", got == (7.5, True, 5), got)
+    check("edit mode: nothing else made, still in Edit Mode",
+          {o.name for o in bpy.data.objects} == state["names"] and bpy.context.mode == 'EDIT_MESH', bpy.context.mode)
+    key('Z', px(0, 0, 1), ctrl=True)
+
+
+def edit_mode_undo_check():
+    got = mesh_now(bpy.data.objects[state["cube"]])
+    check("edit mode: Ctrl+Z takes the cut back", got[:2] == (8.0, True), got)
+    key('Z', px(0, 0, 1), ctrl=True, shift=True)
+
+
+def edit_mode_again_check():
+    got = mesh_now(bpy.data.objects[state["cube"]])
+    check("edit mode: and Ctrl+Shift+Z puts it in again", got[:2] == (7.5, True), got)
+    key('Z', px(0, 0, 1), ctrl=True)
+
+
+def edit_mode_join():
+    a = px(-0.5, -0.5, 1)
+    drag(a, px(0.5, 0.5, 1))
+    type_text(".5", a)
+    key('RET', a)
+
+
+def edit_mode_join_check():
+    got = mesh_now(bpy.data.objects[state["cube"]])
+    check("edit mode: pulled out, it joins the mesh", got == (8.5, True, 5), got)
+    op = bpy.context.window_manager.operators[-1]
+    op.height = -0.25
+    win, area, region = ui()
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.ed.undo_redo()
+        bpy.ops.ed.undo_push(message="Draw Shape")  # as the redo panel does
+
+
+def edit_mode_redo_check():
+    got = mesh_now(bpy.data.objects[state["cube"]])
+    check("edit mode: turned into a cut in the redo panel", got == (7.75, True, 5), got)
+    key('E', px(0, 0, 1))
+
+
+def edit_mode_extrude_check():
+    check("edit mode: E still extrudes", any("extrude" in o for o in modal_ops()), modal_ops())
+    key('ESC', px(0, 0, 1))
+
+
+def edit_mode_smooth():
+    """With a Subdivision Surface on, it's the mesh itself that's drawn on, not its rounded skin."""
+    import bmesh
+    me = bpy.data.objects[state["cube"]].data
+    bm = bmesh.from_edit_mesh(me)
+    bmesh.ops.delete(bm, geom=bm.verts[:], context='VERTS')
+    bmesh.ops.create_cube(bm, size=2)
+    bmesh.update_edit_mesh(me)
+
+
+def edit_mode_smooth2():
+    cube = bpy.data.objects[state["cube"]]
+    cube.modifiers.new("Smooth", 'SUBSURF').levels = 3
+    move(px(0.1, 0.6, 1))
+    move(px(0.0, 0.5, 1))
+
+
+def edit_mode_smooth_check():
+    cube = bpy.data.objects[state["cube"]]
+    plane = sd._IDLE.hover_plane
+    check("edit mode: on the mesh, not its smooth skin", plane is not None and abs(plane[0].z - 1) < 1e-5
+          and abs(plane[1].z - 1) < 1e-5, (plane and tuple(plane[0]), mesh_now(cube)))
+    a = px(-0.5, -0.5, 1)
+    drag(a, px(0.5, 0.5, 1))
+    type_text("-.5", a)
+    key('RET', a)
+
+
+def edit_mode_end():
+    cube = bpy.data.objects[state["cube"]]
+    got = mesh_now(cube)
+    check("edit mode: and it cuts there", got[1] and abs(got[0] - 7.5) < 1e-3, got)
+    check("edit mode: no modal left", not modal_ops(), modal_ops())
+    win, area, region = ui()
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.wm.tool_set_by_id(name="shape_draw.tool")
+    bpy.data.objects.remove(cube, do_unlink=True)
+    for name, hidden in state["kept"].items():
+        if name in bpy.data.objects:
+            bpy.data.objects[name].hide_set(hidden)
+    bpy.context.scene.shape_draw.mode = 'OUTLINE'
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def plane_setup():
+    """Draw On set to View: a plane facing you, through the 3D cursor, over an object."""
+    _w, area, _r = ui()
+    r3 = area.spaces.active.region_3d
+    state["kept"] = {o.name: o.hide_get() for o in bpy.data.objects}
+    state["view"] = r3.view_rotation.copy()
+    for o in bpy.data.objects:
+        o.hide_set(True)
+    tool_props().attach, tool_props().output = 'CUT', 'MESH'
+    scene = bpy.context.scene
+    scene.shape_draw.mode, scene.shape_draw.mirror, scene.shape_draw.draw_on = 'RECT', 'OFF', 'VIEW'
+    scene.cursor.location = (3, 2, 1)
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(3, 2, 1))
+    state["cube"] = bpy.context.active_object.name
+    r3.view_rotation = Euler((1.0, 0, 0.5)).to_quaternion()
+    r3.update()
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def plane_hover():
+    c = px(3, 2, 1)
+    move((c[0] + 30, c[1]))
+    move(c)
+
+
+def plane_hover_check():
+    r3 = ui()[1].spaces.active.region_3d
+    plane = sd._IDLE.hover_plane
+    facing = r3.view_matrix.inverted().col[2].xyz
+    state["facing"] = facing.copy()
+    check("plane: the grid faces you before the first click, over an object too",
+          plane is not None and (plane[1] - facing).length < 1e-4 and sd._IDLE.hover_face is None, plane)
+    c = px(3, 2, 1)
+    size = view3d_utils.region_2d_to_location_3d
+    region = ui()[2]
+    unit = (size(region, r3, (0, 100), (3, 2, 1)) - size(region, r3, (0, 0), (3, 2, 1))).length / 100
+    drag((c[0] - 40, c[1] - 40), (c[0] + 40, c[1] + 40))
+    up = c[1] + 40 + int(1.5 / unit)
+    move((c[0] + 40, up - 5))
+    move((c[0] + 40, up))
+
+
+def plane_turn():
+    """Round to the side, halfway through pulling it up."""
+    check("plane: pulling it up", modal_ops() == ['VIEW3D_OT_shape_draw'], modal_ops())
+    r3 = ui()[1].spaces.active.region_3d
+    r3.view_rotation = Euler((0.9, 0, -0.6)).to_quaternion()
+    r3.update()
+
+
+def plane_turned():
+    c = px(3, 2, 1)
+    move((c[0] + 60, c[1] + 30))
+    move((c[0] + 60, c[1] + 30))
+    key('RET', c)
+
+
+def plane_cut_check():
+    cube = bpy.data.objects[state["cube"]]
+    cuts = [m for m in cube.modifiers if m.type == 'BOOLEAN']
+    cutter = cuts[0].object if cuts else None
+    way = cutter.matrix_world.col[2].xyz.normalized() if cutter else None
+    check("plane: it cuts the selected object, facing the way it was drawn",
+          cutter is not None and (way - state["facing"]).length < 1e-4 and volume(cube) < 7.99, (way, volume(cube)))
+    check("plane: turning the view leaves the height alone", cutter is not None and abs(dims(cutter)[2] - 1.5) < 0.01,
+          cutter and dims(cutter))
+    tool_props().attach = 'OFF'
+    bpy.context.scene.shape_draw.draw_on = 'CURSOR'
+    bpy.context.scene.cursor.rotation_euler = (0.3, 0.4, 0.0)
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
+def plane_cursor_draw():
+    c = px(3, 2, 1)
+    drag((c[0] - 40, c[1] - 40), (c[0] + 40, c[1] + 40))
+    type_text("2", c)
+    key('RET', c)
+
+
+def plane_cursor_check():
+    made = new_objects()
+    ob = made[0] if made else None
+    m = bpy.context.scene.cursor.matrix
+    away = (ob.matrix_world.translation - m.translation).dot(m.col[2].xyz) if ob else None
+    check("plane: on the 3D cursor's own plane", ob is not None and ob.parent is None and abs(away) < 1e-4
+          and (ob.matrix_world.col[2].xyz - m.col[2].xyz).length < 1e-4 and dims(ob)[2] == 2.0, (away, ob and dims(ob)))
+    if ob is not None:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    cube = bpy.data.objects[state["cube"]]
+    cube.modifiers.clear()
+    bpy.context.scene.shape_draw.draw_on = 'VIEW'
+    win, area, region = ui()
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        for o in bpy.context.selected_objects:
+            o.select_set(False)
+        cube.select_set(True)
+        bpy.context.view_layer.objects.active = cube
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.wm.tool_set_by_id(name="shape_draw.edit_tool")
+
+
+def plane_edit_draw():
+    c = px(3, 2, 1)
+    drag((c[0] - 40, c[1] - 40), (c[0] + 40, c[1] + 40))
+    type_text("-9", c)
+    key('RET', c)
+
+
+def plane_end():
+    cube = bpy.data.objects[state["cube"]]
+    got = mesh_now(cube)
+    check("plane: in Edit Mode, pushed in it cuts the mesh from there", got[1] and got[0] < 7.99, got)
+    check("plane: no modal left", not modal_ops(), modal_ops())
+    win, area, region = ui()
+    with bpy.context.temp_override(window=win, area=area, region=region):
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.wm.tool_set_by_id(name="shape_draw.tool")
+    for ob in list(bpy.data.objects):
+        if ob.name not in state["kept"]:
+            bpy.data.objects.remove(ob, do_unlink=True)
+    for name, hidden in state["kept"].items():
+        bpy.data.objects[name].hide_set(hidden)
+    scene = bpy.context.scene
+    scene.shape_draw.mode, scene.shape_draw.draw_on = 'OUTLINE', 'SURFACE'
+    scene.cursor.location, scene.cursor.rotation_euler = (0, 0, 0), (0, 0, 0)
+    r3 = area.spaces.active.region_3d
+    r3.view_rotation = state["view"]
+    r3.update()
+    state["names"] = {o.name for o in bpy.data.objects}
+
+
 def face_hover():
     """Hovering over the block's side with the tool highlights that face before any click."""
     move(px(8.0, 0.2, 1.0))
@@ -1187,8 +1497,18 @@ STEPS = [setup, hover_preview, hover_check, outline_draw, outline_check, typed_l
          fillet_check, wrap_setup, wrap_draw, wrap_check, wrap_edit, wrap_edit_drag, wrap_edit_check, wrap_far, wrap_far_draw, wrap_far_check, cyl_fold, cyl_fold_draw, cyl_fold_check, fillet_draw,
          fillet_check_base, hole_draw, hole_check, hole_redo_check, hole_edit, hole_edit_check, mat_draw, mat_check, mirror_key, mirror_key_check,
          mirror_draw, mirror_check, mirror_rect, mirror_rect_check,
-         text_draw, text_check, text_redo_check, preview_step,
+         text_draw, text_check, text_redo_check,
+         alt_draw, alt_preview_check, alt_check,
+         edit_mode_setup, edit_mode_hover, edit_mode_cut_header, edit_mode_cut_check, edit_mode_undo_check,
+         edit_mode_again_check, edit_mode_join, edit_mode_join_check, edit_mode_redo_check, edit_mode_extrude_check,
+         edit_mode_smooth, edit_mode_smooth2,
+         edit_mode_smooth_check, edit_mode_end,
+         plane_setup, plane_hover, plane_hover_check, plane_turn, plane_turned, plane_cut_check,
+         plane_cursor_draw, plane_cursor_check, plane_edit_draw, plane_end, preview_step,
          preview_check]
+
+if os.environ.get("UI_ONLY"):  # just the steps starting with these, for a quick look (edit_mode,alt)
+    STEPS = [setup] + [f for f in STEPS if f.__name__.startswith(tuple(os.environ["UI_ONLY"].split(",")))]
 
 
 def tick():

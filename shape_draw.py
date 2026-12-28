@@ -7,6 +7,9 @@ Use it from the toolbar ("Draw Shape" tool) or Add menu > Draw Shape.
 Drawing:
   LMB click          add a sharp corner
   LMB drag           add a smooth point, dragging pulls out its curve handles
+  Alt                a sharp corner after a curve: held while dragging or at the next click,
+                     the next edge leaves the point straight (drag the last point again
+                     with Alt to curve that edge its own way)
   click first point  close the outline (or Enter / Space)
   type a number      exact length for the next edge, aimed with the mouse
                      (Enter / click places it, Esc stops typing)
@@ -34,8 +37,11 @@ Extruding:
   wheel / [ ]        taper the far end (0% comes to a point)
   LMB / Enter        finish
   RMB                back to drawing
+Edit Mode (its own Draw Shape tool in the toolbar, or its Add menu):
+  the shape goes straight into the mesh: pull it out to join, push it in to cut (or set it to
+  Join, Cut or Separate), and its faces are left selected
 Edit Outline (E over a shape with the tool active, the tool header, or the Object / right-click menu):
-  drag a point / handle      move it (Alt on a handle breaks the curve)
+  drag a point / handle      move it (Alt on a handle makes a corner there, each side on its own)
   click an edge              add a point there, keeping the curve's shape
   V / double-click a point   switch it between corner and curve
   F                          round the corner under the mouse (or every corner): move or type the radius
@@ -47,7 +53,7 @@ Edit Outline (E over a shape with the tool active, the tool header, or the Objec
 bl_info = {
     "name": "Shape Draw",
     "author": "DevTomUK",
-    "version": (0, 5, 0),
+    "version": (0, 6, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Toolbar > Draw Shape, or Add > Draw Shape",
     "description": "Click out an outline with curved edges, then pull it into a mesh",
@@ -55,6 +61,7 @@ bl_info = {
 }
 
 import math
+import os
 import time
 
 import bpy
@@ -129,6 +136,27 @@ def _same(a, b, eps=1e-7):
 def segment_is_straight(a, b):
     """a, b: point dicts with co / h_in / h_out. Straight when no handles pull."""
     return _same(a["h_out"], a["co"]) and _same(b["h_in"], b["co"])
+
+
+def curved(p):
+    """Does a handle of the point pull? (A corner can have them too, each its own way.)"""
+    return p["smooth"] or not (_same(p["h_in"], p["co"]) and _same(p["h_out"], p["co"]))
+
+
+def pull_handles(p, xy, alt=False, again=False):
+    """The point p with its handles dragged out to xy: a smooth curve through it, or with `alt` a
+    corner. A new one's next edge then leaves straight; one dragged `again` gets a handle of its
+    own for the next edge, and the edge into it stays as it is."""
+    co = tuple(p["co"])
+    if alt and again:
+        return dict(p, h_out=xy, smooth=False)
+    return dict(p, h_in=(2 * co[0] - xy[0], 2 * co[1] - xy[1]), h_out=co if alt else xy,
+                smooth=not alt and not _same(xy, co))
+
+
+def straight_on(p):
+    """p with the edge after it leaving straight, or p itself if it does already."""
+    return p if _same(p["h_out"], p["co"]) else dict(p, h_out=tuple(p["co"]), smooth=False)
 
 
 def sample_outline(points, resolution, closed=True):
@@ -290,7 +318,7 @@ def dash_spans(length_px, dash=7.0, gap=5.0):
 
 def outline_ok(points):
     """Enough points to close a shape: 3, or 2 with a curve between them."""
-    return len(points) >= 3 or (len(points) == 2 and any(q["smooth"] for q in points))
+    return len(points) >= 3 or (len(points) == 2 and any(curved(q) for q in points))
 
 
 # Mirror while drawing: the line runs through the first click, 'X' flips left / right and
@@ -813,10 +841,18 @@ class ShapeDrawSettings(bpy.types.PropertyGroup):
         description="Straighten an edge onto the grid's X or Y axis when it's nearly lined up, "
                     "even while Ctrl turns grid snapping off",
         default=True)
-    on_surface: BoolProperty(
-        name="Draw on Surfaces",
-        description="Start the shape on the face under the mouse instead of the ground",
-        default=True)
+    draw_on: EnumProperty(
+        name="Draw On", default='SURFACE',
+        description="What the first click starts the shape on. On anything but Surface, joins and cuts are "
+                    "with the selected object",
+        items=(('SURFACE', "Surface", "The face under the mouse, or the ground where there isn't one", 'FACESEL', 0),
+               ('GROUND', "Ground", "The ground, even over an object", 'MESH_GRID', 1),
+               ('VIEW', "View", "A plane facing you, through the 3D cursor. It stays put after the first click, so "
+                                "you can turn the view while pulling the shape up", 'HIDE_OFF', 2),
+               ('CURSOR', "3D Cursor", "The 3D cursor's own plane, at whatever angle it's turned to",
+                'PIVOT_CURSOR', 3)))
+    # Draw on Surfaces, up to 0.5: files saved with it off open with Draw On set to Ground
+    on_surface: BoolProperty(default=True, options={'HIDDEN'})
 
 
 class ShapeDrawPoint(bpy.types.PropertyGroup):
@@ -871,6 +907,44 @@ def plane_frame(origin, normal, xaxis):
     m.col[2][:3] = n
     m.col[3][:3] = Vector(origin)
     return m
+
+
+GROUND = ((0, 0, 0), (0, 0, 1), (1, 0, 0))  # as set_plane gives them
+OUT_OF_REACH = {  # clicked, but the plane isn't under the mouse
+    'VIEW': "The View plane goes through the 3D cursor, which is behind you: move it with Shift+right-click",
+    'CURSOR': "The 3D cursor's plane can't be drawn on from this angle: turn the view, or set Draw On to View"}
+GROUND_OUT_OF_REACH = "The ground can't be drawn on from this angle: turn the view, or set Draw On to View"
+
+
+def set_plane(context, choice):
+    """The plane a Draw On setting stands for: (origin, normal, x axis)."""
+    cursor = context.scene.cursor
+    if choice == 'VIEW':  # facing you: x to the right and y up, as you see it
+        turn = context.region_data.view_matrix.inverted().to_3x3()
+    elif choice == 'CURSOR':
+        turn = cursor.matrix.to_3x3()
+    else:
+        return tuple(Vector(v) for v in GROUND)
+    return cursor.location.copy(), turn.col[2].normalized(), turn.col[0].normalized()
+
+
+def plane_hit(context, mouse, origin, normal):
+    """Where the mouse points at a plane, or None if it's edge-on or behind you."""
+    region, rv3d = context.region, context.region_data
+    start = view3d_utils.region_2d_to_origin_3d(region, rv3d, mouse)
+    along = view3d_utils.region_2d_to_vector_3d(region, rv3d, mouse)
+    if abs(along.dot(normal)) < 1e-5:
+        return None
+    hit = geometry.intersect_line_plane(start, start + along, origin, normal)
+    if hit is not None and rv3d.is_perspective and (hit - start).dot(along) <= 0:
+        return None
+    return hit
+
+
+def selected_object(context):
+    """The object a shape drawn on a plane of its own is joined to or cuts: the active one, if it's selected."""
+    ob = context.view_layer.objects.active
+    return ob if ob is not None and ob.select_get() and ob.visible_get() else None
 
 
 def extrude_rings(height, taper=1.0, symmetric=False, fillet=0.0, segments=4, sink=False):
@@ -1488,8 +1562,12 @@ def mesh_islands(tris, n_verts):
     t = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
     if not len(t):
         return np.zeros(0, dtype=np.int64)
-    e0 = np.concatenate([t[:, 0], t[:, 1], t[:, 2]])
-    e1 = np.concatenate([t[:, 1], t[:, 2], t[:, 0]])
+    return joined_up(np.concatenate([t[:, 0], t[:, 1], t[:, 2]]), np.concatenate([t[:, 1], t[:, 2], t[:, 0]]),
+                     n_verts)[t[:, 0]]
+
+
+def joined_up(e0, e1, n_verts):
+    """A number for each vertex, the same for all that edges e0-e1 connect."""
     parent = np.arange(n_verts, dtype=np.int64)
     for _round in range(200):
         a, b = parent[e0], parent[e1]
@@ -1502,7 +1580,7 @@ def mesh_islands(tris, n_verts):
             if np.array_equal(jumped, parent):
                 break
             parent = jumped
-    return parent[t[:, 0]]
+    return parent
 
 
 def edge_aware_normals_np(me, nmat):
@@ -1613,8 +1691,9 @@ class SurfaceWrap:
         self._tri_vectors = {}
         self._unit = (Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
         ob_eval = target.evaluated_get(depsgraph)
+        editing = being_edited(target)
         try:
-            me = ob_eval.to_mesh()
+            me = cage_mesh(target) if editing else ob_eval.to_mesh()
         except RuntimeError:
             return
         try:
@@ -1643,7 +1722,8 @@ class SurfaceWrap:
                     hi = Vector((max(v[k] for v in self.verts) for k in range(3)))
                     self.reach = reach or max((hi - lo).length, 1e-3)
         finally:
-            ob_eval.to_mesh_clear()
+            if not editing:
+                ob_eval.to_mesh_clear()
         self.islands = None
         self._island_trees = {}
         if len(self.tris):
@@ -1922,6 +2002,8 @@ _MAPS = {}  # (surface, anchor, axes, method) -> SurfaceMap, so its walked point
 
 def clear_caches(*_args):
     _WRAPS.clear()
+    _CAGES.clear()
+    _OTHERS[:] = [None, [], []]
     _MAPS.clear()
 
 
@@ -2519,9 +2601,43 @@ def relax_folds(keys, points, faces, smap, rounds=6, steps=8):
     return points
 
 
-def wrap_mesh(me, matrix, smap, anchor, lift=0.0):
+def fold_depths(cells, points, normals, side):
+    """How far each point can go along its normal (`side` 1, or -1 for inwards) before a cell it's a
+    corner of closes up and turns inside out, as it does past the middle of a bend: {point: distance},
+    for those with a limit."""
+    out = {}
+    for cell in cells:
+        for k in range(1, len(cell) - 1):
+            i, j, m = cell[0], cell[k], cell[k + 1]
+            e, f = points[j] - points[i], points[m] - points[i]
+            de, df = (normals[j] - normals[i]) * side, (normals[m] - normals[i]) * side
+            up = normals[i] + normals[j] + normals[m]
+            # the area seen from above, at distance t: a + b t + c t^2
+            a = e.cross(f).dot(up)
+            if a < 0:
+                e, f, de, df, a = f, e, df, de, -a
+            if a < 1e-30:
+                continue
+            b = (de.cross(f) + e.cross(df)).dot(up)
+            c = de.cross(df).dot(up)
+            root = b * b - 4 * a * c
+            if root < 0 or (b >= 0 and c >= 0):
+                continue  # never closes
+            low = -b + math.sqrt(root)
+            if low <= 0:
+                continue
+            t = 2 * a / low
+            for q in (i, j, m):
+                if t < out.get(q, math.inf):
+                    out[q] = t
+    return out
+
+
+def wrap_mesh(me, matrix, smap, anchor, lift=0.0, cutter=False):
     """Move a flat-built shape's vertices onto the surface: walked out from the anchor,
-    heights out from the surface, along its normal smoothed over about the shape's thickness."""
+    heights out from the surface, along its normal smoothed over about the shape's thickness.
+    A cutter goes no deeper than where its sides meet: past there it would be inside out, and
+    leave a lump of what it should have cut away."""
     if smap is None:
         return
     inv = matrix.inverted_safe()
@@ -2549,8 +2665,19 @@ def wrap_mesh(me, matrix, smap, anchor, lift=0.0):
     points = relaxed
     thick = max((abs(z) * sz for z in zs), default=0.0) + abs(lift)
     normals = smoothed_normals(keys, points, thick * 3.0)
+    limits = {}
+    if cutter:
+        ends = {-1: z0, 1: max(zs, default=0.0)}
+        for side, z in ends.items():
+            cells = [[key_of[i] for i in f.vertices] for f in me.polygons
+                     if all(abs(zs[i] - z) < 1e-9 for i in f.vertices)]
+            limits[side] = fold_depths(cells, [q[0] for q in points], normals, side)
     for v, i in zip(me.vertices, key_of, strict=True):
-        v.co = inv @ (points[i][0] + normals[i] * (v.co.z * sz + lift))
+        out = v.co.z * sz + lift
+        if limits:
+            side = -1 if out < 0 else 1
+            out = side * min(abs(out), 0.95 * limits[side].get(i, math.inf))
+        v.co = inv @ (points[i][0] + normals[i] * out)
     me.update()
 
 
@@ -2581,7 +2708,7 @@ def build_curve(name, points, height, bevel, bevel_segments, resolution, holes=(
         sp.use_cyclic_u = True
         for bp, p in zip(sp.bezier_points, ring, strict=True):
             bp.co = (p["co"][0], p["co"][1], 0.0)
-            if p["smooth"] or not (_same(p["h_in"], p["co"]) and _same(p["h_out"], p["co"])):
+            if curved(p):
                 # smooth points, and corners between curved edges (a cog's rounded gaps)
                 bp.handle_left_type = bp.handle_right_type = 'FREE'
                 bp.handle_left = (p["h_in"][0], p["h_in"][1], 0.0)
@@ -2646,6 +2773,80 @@ def pick_solver(mod, target, depsgraph):
     mod.solver = 'MANIFOLD' if 'MANIFOLD' in solvers and is_closed(target, depsgraph) else 'EXACT'
 
 
+def folds(me):
+    """Does the mesh go through itself? A shape wrapped round a bend tighter than it's deep does.
+    (Only worth asking of a wrapped one: sides that just touch, like a wall's two bevels, count.)"""
+    if not len(me.polygons):
+        return False
+    faces = [tuple(p.vertices) for p in me.polygons]
+    tree = BVHTree.FromPolygons([v.co for v in me.vertices], faces)
+    return any(a < b and set(faces[a]).isdisjoint(faces[b]) for a, b in tree.overlap(tree))
+
+
+JOIN_DEPTH = 1e-5
+
+
+def join_depth(target, origin):
+    """How far inside the surface a joined shape starts. Resting right on it, rounding can leave it
+    a millionth above: not touching, so a separate piece inside the same mesh."""
+    corners = [target.matrix_world @ Vector(c) for c in target.bound_box]
+    return JOIN_DEPTH * max(1e-3, *(abs(v) for c in (*corners, Vector(origin)) for v in c))
+
+
+def corners_of(me):
+    """The mesh's vertices, as (n, 3) floats."""
+    co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def weld_slivers(me, before, matrix, most):
+    """Close up the hair-thin faces a join leaves where the shape is flush with an edge: edges
+    shorter than `most` in the world, and only at corners the join made (`before` is corners_of the
+    mesh as it was), so fine detail that was there already is never touched."""
+    if np is None or before is None or not len(me.edges):
+        return
+    co = corners_of(me)
+    ends = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", ends)
+    ends = ends.reshape(-1, 2)
+    turn = np.array(matrix.to_3x3(), dtype=np.float64)
+    short = ends[(((co[ends[:, 0]] - co[ends[:, 1]]) @ turn.T) ** 2).sum(axis=1) < most * most]
+    if not len(short):
+        return
+    whole = np.dtype((np.void, 12))  # (+ 0.0 turns -0.0 into 0.0: they're compared as bytes)
+    ids = np.unique(short)
+    kept = np.isin(np.ascontiguousarray(co[ids] + 0.0).view(whole).ravel(),
+                   np.ascontiguousarray(before + 0.0).view(whole).ravel())
+    old = dict(zip(ids.tolist(), kept.tolist(), strict=True))
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.verts.ensure_lookup_table()
+    into = {}
+    for a, b in short.tolist():
+        while a in into:
+            a = into[a]
+        while b in into:
+            b = into[b]
+        if a == b or (old[a] and old[b] and ((co[a] != co[b]).any() or (before == co[a]).all(axis=1).sum() > 1)):
+            continue  # both there before (unless a solver has made one corner into two)
+        into[b if old[a] else a] = a if old[a] else b
+    onto = {}
+    for v in into:
+        end = into[v]
+        while end in into:
+            end = into[end]
+        onto[bm.verts[v]] = bm.verts[end]
+    if onto:
+        # a face that would meet itself is dropped by the weld: then the slivers are better left
+        was, gaps = bm.calc_volume(signed=True), sum(len(e.link_faces) != 2 for e in bm.edges)
+        bmesh.ops.weld_verts(bm, targetmap=onto)
+        if sum(len(e.link_faces) != 2 for e in bm.edges) <= gaps \
+                and abs(bm.calc_volume(signed=True) - was) <= 1e-3 * abs(was):
+            bm.to_mesh(me)
+    bm.free()
+
+
 def match_materials(mod, obj):
     """A shape with a material (the surface's): its faces keep it in the object it joins or
     cuts, through the object's own slot for that material (added if it has none)."""
@@ -2653,7 +2854,16 @@ def match_materials(mod, obj):
         mod.material_mode = 'TRANSFER'
 
 
-def join_into(context, obj, target):
+def add_bevel(obj, width, segments, free_only):
+    mod = obj.modifiers.new("Bevel", 'BEVEL')
+    mod.width = width
+    mod.segments = segments
+    # Edge weights from build_mesh: base rim 0, everything else 1.
+    mod.limit_method = 'WEIGHT' if free_only else 'ANGLE'
+    mod.harden_normals = False
+
+
+def join_into(context, obj, target, bent=False):
     """Boolean-union obj (with its modifiers) into target's own mesh, then delete obj.
 
     The union goes first in target's stack, so target's existing modifiers
@@ -2664,8 +2874,11 @@ def join_into(context, obj, target):
     match_materials(mod, obj)
     mod.show_viewport = False  # judge the object without the union in it
     pick_solver(mod, target, context.evaluated_depsgraph_get())
+    mod.use_self = bent and folds(obj.data)
     mod.show_viewport = True
     mod.object = obj
+    before = corners_of(target.data) if np is not None else None
+    most = 10 * join_depth(target, obj.matrix_world.translation)
     try:
         with context.temp_override(object=target, active_object=target,
                                    selected_objects=[target], selected_editable_objects=[target]):
@@ -2676,11 +2889,473 @@ def join_into(context, obj, target):
         if mod.name in target.modifiers:
             target.modifiers.remove(mod)
         return False
+    weld_slivers(target.data, before, target.matrix_world, most)
     me = obj.data
     bpy.data.objects.remove(obj, do_unlink=True)
     if me.users == 0:
         bpy.data.meshes.remove(me)
     return True
+
+
+# ---------------------------------------------------------------------------
+# Edit Mode: drawing on the mesh being edited, and putting shapes straight into it
+# ---------------------------------------------------------------------------
+
+NEW_FACES = "shape_draw_new"  # marks a shape's own faces while it's being merged
+OLD_PARTS = "shape_draw_old"  # and what the merged mesh takes the place of
+EXACT_MOST = 20000            # faces: a second try with the Exact solver on more could take a minute
+_CHANGES = [0, 0]             # go up whenever a mesh / an object changes, so nothing out of date is reused
+_CAGES = {}                   # object name -> (change it was read at, BVHTree of the mesh being edited)
+_OTHERS = [None, [], []]      # what the boxes were read for, and the other meshes' boxes
+
+
+def _on_change(_scene, depsgraph):
+    if depsgraph.id_type_updated('MESH'):
+        _CHANGES[0] += 1
+    if depsgraph.id_type_updated('OBJECT'):
+        _CHANGES[1] += 1
+
+
+def being_edited(ob):
+    """Is ob a mesh open in Edit Mode?"""
+    return ob is not None and ob.type == 'MESH' and ob.mode == 'EDIT'
+
+
+def edited_object(context, target):
+    """The mesh in Edit Mode that a shape drawn on `target` (or on nothing) goes into."""
+    if being_edited(target):
+        return target
+    if being_edited(context.view_layer.objects.active):
+        return context.view_layer.objects.active
+    return next((o for o in context.objects_in_mode_unique_data if being_edited(o)), None)
+
+
+def edit_result(choice, height, symmetric, target, free=False):
+    """What an Edit Mode shape does ('JOIN', 'CUT' or 'ADD'), for the tool's setting. `free`: it's
+    drawn on a plane of its own, which can go anywhere through the mesh."""
+    if choice != 'AUTO':
+        return choice
+    if not free and not being_edited(target):  # drawn on something else, or on the ground beside it
+        return 'ADD'
+    return 'CUT' if height < 0 and not symmetric else 'JOIN'
+
+
+def cage_mesh(ob):
+    """The mesh being edited as it is now, without its modifiers. Read only."""
+    ob.update_from_editmode()
+    return ob.data
+
+
+def cage_tree(ob):
+    got = _CAGES.get(ob.name)
+    if got is None or got[0] != _CHANGES[0]:
+        bm = bmesh.from_edit_mesh(ob.data)
+        bm.verts.index_update()
+        bm.faces.index_update()
+        got = (_CHANGES[0], BVHTree.FromBMesh(bm))
+        if len(_CAGES) >= 3:
+            _CAGES.pop(next(iter(_CAGES)))
+        _CAGES[ob.name] = got
+    return got[1]
+
+
+def _others(context, depsgraph):
+    """The other meshes in view while one is being edited, with their boxes in the world (kept
+    until an object changes: this is asked on every mouse move)."""
+    seen = [o for o in context.visible_objects if o.type == 'MESH' and not being_edited(o)]
+    key = (_CHANGES[1], len(seen), hash(tuple(o.name for o in seen)))
+    if _OTHERS[0] != key:
+        low, high = [], []
+        for o in seen:
+            corners = [o.matrix_world @ Vector(c) for c in o.evaluated_get(depsgraph).bound_box]
+            low.append([min(c[k] for c in corners) for k in range(3)])
+            high.append([max(c[k] for c in corners) for k in range(3)])
+        _OTHERS[:] = [key, low, high]
+    return seen, _OTHERS[1], _OTHERS[2]
+
+
+def _boxes_hit(low, high, origin, direction):
+    """Which of the boxes the ray goes through."""
+    if not low:
+        return []
+    if np is None:
+        return list(range(len(low)))
+    way = np.array([d if abs(d) > 1e-12 else 1e-12 for d in direction])
+    pad = 1e-5
+    a, b = (np.array(low) - pad - np.array(origin)) / way, (np.array(high) + pad - np.array(origin)) / way
+    near, far = np.minimum(a, b).max(axis=1), np.maximum(a, b).min(axis=1)
+    return np.nonzero((far >= near) & (far >= 0))[0].tolist()
+
+
+def cast(context, depsgraph, origin, direction):
+    """What the ray hits first, as Scene.ray_cast gives it. In Edit Mode a mesh being edited is hit
+    as it really is, not with its modifiers (a cut into the smoothed or mirrored surface would miss
+    the mesh), and from a tree that's kept: Scene.ray_cast makes a new one every time there, which
+    takes far too long for each mouse move over a dense mesh."""
+    if context.mode != 'EDIT_MESH':
+        return context.scene.ray_cast(depsgraph, origin, direction)
+    hit, best = (False, Vector(), Vector(), -1, None, Matrix()), math.inf
+    seen, low, high = _others(context, depsgraph)
+    # the ones being edited first: they win over anything in exactly the same place
+    todo = [o for o in context.objects_in_mode_unique_data if being_edited(o) and o.visible_get()]
+    todo += [seen[i] for i in _boxes_hit(low, high, origin, direction)]
+    for ob in todo:
+        mw = ob.matrix_world
+        try:
+            inv = mw.inverted()
+        except ValueError:  # scaled to nothing
+            continue
+        start, along = inv @ origin, (inv.to_3x3() @ direction).normalized()
+        if being_edited(ob):
+            loc, nor, idx = _cage_hit(ob, start, along)
+        else:
+            try:
+                ok, loc, nor, idx = ob.evaluated_get(depsgraph).ray_cast(start, along)
+            except RuntimeError:  # nothing in it to hit
+                continue
+            loc = loc if ok else None
+        if loc is None:
+            continue
+        at = mw @ loc
+        if (at - origin).dot(direction) < best:
+            best = (at - origin).dot(direction)
+            hit = (True, at, (inv.to_3x3().transposed() @ nor).normalized(), idx, ob, mw.copy())
+    return hit
+
+
+def on_face(point, normal, corners):
+    """Where a ray hit a face, moved onto it exactly: how far off it is goes up with how far away
+    the ray started. The level is read from the corners, unless the face isn't flat."""
+    levels = [c.dot(normal) for c in corners or ()]
+    if not levels:
+        return point
+    low, high = min(levels), max(levels)
+    if high - low > 1e-5 * max((c - corners[0]).length for c in corners):
+        return point
+    return point + normal * ((low if low == high else sum(levels) / len(levels)) - point.dot(normal))
+
+
+def _cage_hit(ob, start, along):
+    """(point, normal, face) where a ray in ob's own space meets the mesh being edited."""
+    tree = cage_tree(ob)
+    bm = bmesh.from_edit_mesh(ob.data)
+    bm.faces.ensure_lookup_table()
+    for _hidden in range(256):  # hidden faces don't get in the way
+        loc, nor, idx, _d = tree.ray_cast(start, along)
+        if loc is None or not bm.faces[idx].hide:
+            return loc, nor, idx
+        start = loc + along * max(1e-6, (loc - start).length * 1e-5)
+    return None, None, -1
+
+
+def parts_in_box(me, lo, hi):
+    """(which faces are in a connected part of me that reaches into the box, are there loose edges
+    or vertices)."""
+    if np is None:
+        return [True] * len(me.polygons), True
+    n = len(me.vertices)
+    co = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    ends = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", ends)
+    _roots, part = np.unique(joined_up(ends[0::2], ends[1::2], n), return_inverse=True)
+    low, high = np.full((len(_roots), 3), np.inf), np.full((len(_roots), 3), -np.inf)
+    np.minimum.at(low, part, co)
+    np.maximum.at(high, part, co)
+    reached = ((low <= np.array(hi)) & (high >= np.array(lo))).all(axis=1)
+    corner_v, corner_e = np.empty(len(me.loops), dtype=np.int64), np.empty(len(me.loops), dtype=np.int64)
+    me.loops.foreach_get("vertex_index", corner_v)
+    me.loops.foreach_get("edge_index", corner_e)
+    first = np.empty(len(me.polygons), dtype=np.int64)
+    me.polygons.foreach_get("loop_start", first)
+    loose = len(np.unique(corner_e)) < len(me.edges) or len(np.unique(corner_v)) < n
+    return reached[part[corner_v[first]]].tolist(), loose
+
+
+def volume_and_gaps(me, touching=False):
+    """(volume, how many edges aren't between exactly two faces). With `touching`, four is fine too:
+    two sides that meet along an edge, as they do where a shape was folded."""
+    fine = (2, 4) if touching else (2,)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    v = bm.calc_volume(signed=True), sum(len(e.link_faces) not in fine for e in bm.edges)
+    bm.free()
+    return v
+
+
+def unfolded(context, shape):
+    """A copy of a shape that goes through itself, made into one plain solid, or None if Blender
+    can't. Cut with as it is, the parts it covers twice would be left in the mesh as crumbs."""
+    ob = bpy.data.objects.new("Shape Draw shape", shape)
+    context.scene.collection.objects.link(ob)
+    try:
+        mod = ob.modifiers.new("Unfold", 'BOOLEAN')
+        mod.operation, mod.solver, mod.use_self = 'UNION', 'EXACT', True
+        mod.operand_type = 'COLLECTION'  # with none picked, it's joined with itself
+        dg = context.evaluated_depsgraph_get()
+        got = bpy.data.meshes.new_from_object(ob.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+    finally:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    was, now = volume_and_gaps(shape)[0], volume_and_gaps(got, touching=True)
+    if now[1] == 0 and 0.5 * was < now[0] < 2 * was:
+        return got
+    bpy.data.meshes.remove(got)
+    return None
+
+
+def drop_crumbs(me, new, size, taken, folded, joined=False):
+    """Take out the loose bits a cut can leave behind: any with no thickness to speak of next to
+    the shape's `size`, and after a shape that went through itself (`folded`) small ones that are
+    mostly cut faces (`new`), and any made of nothing else, since they were inside the cut. Never
+    the biggest piece. `taken` is the volume cut away. After a join onto a curved surface (`joined`),
+    the specks and bubbles sealed in where the two meet. Returns which faces of what's left are new."""
+    if np is None or not len(me.polygons):
+        return new
+    n = len(me.vertices)
+    ends = np.empty(len(me.edges) * 2, dtype=np.int64)
+    me.edges.foreach_get("vertices", ends)
+    root = joined_up(ends[0::2], ends[1::2], n)
+    me.calc_loop_triangles()
+    tris = np.empty(len(me.loop_triangles) * 3, dtype=np.int64)
+    me.loop_triangles.foreach_get("vertices", tris)
+    tris = tris.reshape(-1, 3)
+    of = np.empty(len(me.loop_triangles), dtype=np.int64)
+    me.loop_triangles.foreach_get("polygon_index", of)
+    parts, part = np.unique(root[tris[:, 0]], return_inverse=True)
+    if len(parts) < 2:
+        return new
+    co = corners_of(me).astype(np.float64)
+    a = co[parts[part]]  # each part measured from a corner of its own
+    a, b, c = (co[tris[:, k]] - a for k in range(3))
+    volume = np.bincount(part, np.einsum('ij,ij->i', a, np.cross(b, c)) / 6)
+    areas = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
+    area = np.bincount(part, areas)
+    fresh = np.bincount(part, areas * np.array(new, dtype=np.float64)[of]) / np.maximum(area, 1e-30)
+    drop = 3 * np.abs(volume) < 1e-4 * size * area
+    if joined:
+        drop |= (fresh > 0.4) & (np.abs(volume) < 0.002 * abs(taken))
+    elif folded:
+        drop |= (fresh > 0.45) & (np.abs(volume) < 0.02 * abs(taken))
+        drop |= fresh > 0.95
+    drop[np.argmax(volume)] = False
+    if not drop.any():
+        return new
+    gone = np.zeros(len(me.polygons), dtype=bool)
+    gone[of] = drop[part]
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.delete(bm, geom=[f for f, g in zip(bm.faces[:], gone.tolist(), strict=True) if g], context='FACES')
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context='VERTS')
+    bm.to_mesh(me)
+    bm.free()
+    return [f for f, g in zip(new, gone.tolist(), strict=True) if not g]
+
+
+def _merged(context, ob, shape, how, bent):
+    """The part of ob's mesh that `shape` (a mesh, in ob's own space) reaches, joined with it or cut
+    by it: (new mesh, which of ob's faces it takes the place of). The mesh is None if nothing would
+    change, or False if Blender got it wrong. `bent`: it's wrapped, so it may go through itself."""
+    body = cage_mesh(ob).copy()  # its own datablock, not in Edit Mode
+    made, objects = [body], []
+    try:
+        for i, slot in enumerate(ob.material_slots):
+            if i < len(body.materials):
+                body.materials[i] = slot.material  # (a slot can belong to the object)
+        co = [v.co for v in shape.vertices]
+        lo, hi = ([f(v[k] for v in co) for k in range(3)] for f in (min, max))
+        pad = 1e-5 * max(1e-3, *(b - a for a, b in zip(lo, hi, strict=True)))
+        reached, loose = parts_in_box(body, [v - pad for v in lo], [v + pad for v in hi])
+        if not any(reached):
+            return None, []
+        if loose or not all(reached):  # leave the rest of the mesh out of it
+            bm = bmesh.new()
+            bm.from_mesh(body)
+            bmesh.ops.delete(bm, geom=[f for f, r in zip(bm.faces[:], reached, strict=True) if not r], context='FACES')
+            bmesh.ops.delete(bm, geom=[e for e in bm.edges if not e.link_faces], context='EDGES')
+            bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context='VERTS')
+            bm.to_mesh(body)
+            bm.free()
+        folded = bent and folds(shape)
+        tidy = unfolded(context, shape) if folded else None
+        as_drawn, shape = shape, tidy or shape
+        if tidy is not None:
+            made.append(tidy)
+        objects = [bpy.data.objects.new("Shape Draw body", body), bpy.data.objects.new("Shape Draw shape", shape)]
+        for o in objects:
+            context.scene.collection.objects.link(o)
+        mod = objects[0].modifiers.new("Merge", 'BOOLEAN')
+        mod.operation = 'UNION' if how == 'JOIN' else 'DIFFERENCE'
+        mod.show_viewport = False
+        dg = context.evaluated_depsgraph_get()
+        pick_solver(mod, objects[0], dg)
+        # What a closed mesh turns into is checked: no more can go or be added than fits in the
+        # shape's box, and it stays closed. Now and then (a shape folded through itself round a
+        # tight corner) a solver loses the mesh or leaves it in tatters
+        was, gaps = volume_and_gaps(body)
+        closed = gaps == 0 and was > 0
+        most = math.prod(b - a + 2 * pad for a, b in zip(lo, hi, strict=True)) + abs(was) * 1e-4
+        least = abs(was) * 1e-4
+        mod.object = objects[1]
+        mod.show_viewport = True
+        # A shape joined onto a surface it's wrapped round stands out from it: more has to be added
+        least_added = 0.01 * abs(volume_and_gaps(shape)[0]) if folded and how == 'JOIN' else -least
+        tries = [(mod.solver, shape, '')]
+        if len(body.polygons) + len(shape.polygons) <= EXACT_MOST:
+            if mod.solver == 'MANIFOLD':  # it turns some meshes down, without a word
+                tries.append(('EXACT', shape, ''))
+            if tidy is not None:  # often neater, but not to be trusted on its own
+                tries.append(('EXACT', as_drawn, ''))
+                tries.append(('EXACT', as_drawn, 'SELF'))  # slow, but it copes with the most
+            tries.append(('EXACT', shape, 'BIGGER'))
+        out, new, fewest, changed, volume = None, [], (math.inf, 0), False, was
+        for solver, operand, extra in tries:
+            if extra and closed and not fewest[0]:
+                break  # good enough: no holes, only sides that touch
+            if extra == 'BIGGER':
+                # Sides that are almost in line with the mesh's, but not quite, can leave gaps: once
+                # more with the shape a hair bigger (not if it just didn't touch the mesh)
+                if not (closed and changed):
+                    break
+                mid = Matrix.Translation([(a + b) / 2 for a, b in zip(lo, hi, strict=True)])
+                shape.transform(mid @ Matrix.Scale(1 + 2e-5, 4) @ mid.inverted())
+            mod.solver, objects[1].data = solver, operand
+            mod.use_self = extra == 'SELF' or (folded and tidy is None)
+            dg = context.evaluated_depsgraph_get()
+            got = bpy.data.meshes.new_from_object(objects[0].evaluated_get(dg), preserve_all_data_layers=True,
+                                                  depsgraph=dg)
+            made.append(got)
+            marks = got.attributes.get(NEW_FACES)
+            fresh = [False] * len(got.polygons)
+            if marks is not None and marks.domain == 'FACE':
+                marks.data.foreach_get("value", fresh)
+            if not any(fresh) and (len(got.polygons), len(got.vertices)) == (len(body.polygons), len(body.vertices)):
+                continue  # untouched
+            changed, v, gaps, holes = True, was, 0, 0
+            if closed:
+                v, gaps = volume_and_gaps(got)
+                # (the sides of a folded shape can touch: that's no hole)
+                holes = volume_and_gaps(got, touching=True)[1] if folded and gaps else gaps
+                low, high = (-most, least) if how == 'CUT' else (least_added, most)
+                if not low <= v - was <= high or holes > 12:  # (a hairline gap is no reason to refuse it)
+                    continue
+                if out is not None and operand is not shape and abs(v - volume) > 0.01 * abs(volume - was):
+                    continue
+            if (holes, gaps) < fewest:
+                out, new, fewest, volume = got, fresh, (holes, gaps), v
+            if not gaps:
+                break
+        if out is None:
+            return (False if changed else None), []
+        made.remove(out)
+        if closed and (how == 'CUT' or bent):
+            new = drop_crumbs(out, new, max(b - a for a, b in zip(lo, hi, strict=True)),
+                              was - volume, folded, how == 'JOIN')
+        out.vertices.foreach_set("select", [False] * len(out.vertices))
+        out.edges.foreach_set("select", [False] * len(out.edges))
+        out.polygons.foreach_set("select", new)
+        world = stored_world_matrix(ob)
+        weld_slivers(out, corners_of(body) if np is not None else None, world,
+                     10 * join_depth(ob, world @ shape.vertices[0].co))
+        return out, reached
+    finally:
+        for o in objects:
+            bpy.data.objects.remove(o, do_unlink=True)
+        for me in made:
+            bpy.data.meshes.remove(me)
+
+
+def into_edit_mesh(context, ob, shape_ob, world, how, material="", bent=False, add_missed=False):
+    """Put a finished shape (an object nothing else uses yet, placed at `world`) into ob, a mesh
+    open in Edit Mode, and leave its faces selected. Returns what happened: 'JOIN', 'CUT', 'ADD',
+    'NONE' if a cut didn't reach the mesh, or 'FAILED' if Blender couldn't make it (nothing is changed).
+    `add_missed`: a cut that doesn't reach the mesh is added as a part of its own instead.
+    The shape's object is used up."""
+    context.scene.collection.objects.link(shape_ob)
+    plain = shape_ob.data
+    try:
+        dg = context.evaluated_depsgraph_get()
+        shape = bpy.data.meshes.new_from_object(shape_ob.evaluated_get(dg), depsgraph=dg)  # with its bevel
+    finally:
+        bpy.data.objects.remove(shape_ob, do_unlink=True)
+        bpy.data.meshes.remove(plain)
+    out = None
+    try:
+        to_ob = stored_world_matrix(ob).inverted_safe() @ world
+        shape.transform(to_ob)
+        if to_ob.determinant() < 0:
+            shape.flip_normals()
+        weights = shape.attributes.get("bevel_weight_edge")
+        if weights is not None:  # its bevel is made: the mesh's own bevels aren't to see them
+            shape.attributes.remove(weights)
+        # Its UVs go on the mesh's own map, if it has one, and its seams only in with others
+        # (they show as red lines)
+        cage = cage_mesh(ob)
+        for layer in list(shape.uv_layers)[0 if cage.uv_layers.active is None else 1:]:
+            shape.uv_layers.remove(layer)
+        if shape.uv_layers:
+            shape.uv_layers[0].name = cage.uv_layers.active.name
+        seams = [False] * len(cage.edges)
+        cage.edges.foreach_get("use_seam", seams)
+        if not any(seams):
+            shape.edges.foreach_set("use_seam", [False] * len(shape.edges))
+        # the material of the face it was drawn on, or the one new faces would get
+        names = [slot.material.name if slot.material else "" for slot in ob.material_slots]
+        index = names.index(material) if material and material in names else ob.active_material_index
+        shape.materials.clear()
+        for slot in ob.material_slots:
+            shape.materials.append(slot.material)
+        shape.polygons.foreach_set("material_index", [index if names else 0] * len(shape.polygons))
+        shape.attributes.new(NEW_FACES, 'BOOLEAN', 'FACE').data.foreach_set("value", [True] * len(shape.polygons))
+
+        reached = []
+        if how != 'ADD':
+            out, reached = _merged(context, ob, shape, how, bent)
+            if out is False:
+                out = None
+                return 'FAILED'
+            if out is None and how == 'CUT' and not add_missed:
+                return 'NONE'
+        if out is None:
+            how, reached = 'ADD', []
+            shape.polygons.foreach_set("select", [True] * len(shape.polygons))
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(ob.data)
+        # What was there is marked: adding a mesh makes every reference to a face or vertex out of
+        # date, and new ones can come before old ones
+        if any(reached):
+            old = bm.faces.layers.int.new(OLD_PARTS)
+            for f, r in zip(bm.faces, reached, strict=True):
+                if r:
+                    f[old] = 1
+        if bm.verts.layers.shape:
+            old = bm.verts.layers.int.new(OLD_PARTS)
+            for v in bm.verts:
+                v[old] = 1
+        fresh = out or shape
+        marks = fresh.attributes.get(NEW_FACES)
+        if marks is not None:  # done with, and it would be left on the mesh
+            fresh.attributes.remove(marks)
+        bm.from_mesh(fresh)
+        old = bm.verts.layers.int.get(OLD_PARTS)
+        if old is not None:  # the new ones in place in every shape key, not at the origin
+            keys = bm.verts.layers.shape.values()
+            for v in bm.verts:
+                if not v[old]:
+                    for key in keys:
+                        v[key] = v.co
+            bm.verts.layers.int.remove(old)
+        old = bm.faces.layers.int.get(OLD_PARTS)
+        if old is not None:
+            bmesh.ops.delete(bm, geom=[f for f in bm.faces if f[old]], context='FACES')
+            bm.faces.layers.int.remove(bm.faces.layers.int[OLD_PARTS])
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(ob.data, loop_triangles=True, destructive=True)
+        return how
+    finally:
+        for me in (shape, out):
+            if me is not None:
+                bpy.data.meshes.remove(me)
 
 
 # ---------------------------------------------------------------------------
@@ -2710,6 +3385,10 @@ def store_outline(ob, points, height, output, resolution, free_only, bevel, beve
         "holes": [v for h in holes for v in _flat_points(h)], "hole_sizes": [len(h) for h in holes],
         # wall thickness (0.5): 0 is solid
         "wall": float(extra.get("wall", 0.0)), "floor": float(extra.get("floor", 0.0)),
+        # a cut drawn on a plane of its own (0.6): not into a surface, so it can go either way
+        "free_cut": bool(extra.get("free_cut", False)),
+        # how many vertices it made (0.6): a different number means the mesh has been changed since
+        "verts": len(ob.data.vertices) if ob.type == 'MESH' else 0,
     }
     rep = repeat_settings(extra.get("repeat"))
     if rep is not None:  # copies (0.5), of the run of outlines from / to (0 is the first)
@@ -2724,7 +3403,7 @@ def store_outline(ob, points, height, output, resolution, free_only, bevel, beve
 
 
 OUTLINE_EXTRA = ("fillet", "fillet_segments", "wrap_target", "wrap_detail", "lift", "sink", "wrap_anchor",
-                 "wrap_method", "holes", "wall", "floor", "repeat")
+                 "wrap_method", "holes", "wall", "floor", "free_cut", "repeat")
 
 
 def outline_extra(d):
@@ -2747,7 +3426,7 @@ def load_outline(ob):
     d.setdefault("taper", 1.0)  # outlines saved by 0.2
     d["symmetric"] = bool(d.get("symmetric", False))
     for k, v in (("fillet", 0.0), ("fillet_segments", 4), ("wrap_target", ""), ("wrap_detail", 32), ("lift", 0.0),
-                 ("sink", False), ("wall", 0.0), ("floor", 0.0)):
+                 ("sink", False), ("wall", 0.0), ("floor", 0.0), ("free_cut", False)):
         d.setdefault(k, v)
     d["wrap_anchor"] = tuple(d.get("wrap_anchor", (0.0, 0.0)))
     d["repeat"] = repeat_settings(d.get("repeat"))
@@ -2766,9 +3445,10 @@ def _fingerprint(ob_eval):
     (Curves and text are turned into a mesh for a moment to read them.)"""
     if np is None:
         return None
-    temp = ob_eval.type != 'MESH'
+    editing = being_edited(ob_eval.original)
+    temp = ob_eval.type != 'MESH' and not editing
     try:
-        me = ob_eval.to_mesh() if temp else ob_eval.data
+        me = cage_mesh(ob_eval.original) if editing else ob_eval.to_mesh() if temp else ob_eval.data
     except RuntimeError:
         return None
     try:
@@ -2868,7 +3548,8 @@ def rebuild_from_outline(ob, d, wrap=None, smap=None):
                          sink=d.get("sink", False), holes=hole_samples, wall=d.get("wall", 0.0),
                          floor=d.get("floor", 0.0))
         if wrap is not None:
-            wrap_mesh(new, ob.matrix_world, smap, d.get("wrap_anchor", (0.0, 0.0)), d.get("lift", 0.0))
+            wrap_mesh(new, ob.matrix_world, smap, d.get("wrap_anchor", (0.0, 0.0)), d.get("lift", 0.0),
+                      cutter=d["cut"])
     for mat in old.materials:
         new.materials.append(mat)
     ob.data = new
@@ -3049,8 +3730,10 @@ NAV_EVENTS = {
 }
 CLOSE_PX = 14.0
 DRAG_PX = 6.0
+END_ON = 0.985  # looking this straight along the arrow (within 10 degrees), the mouse can't follow it
 
-DRAW_HINT = ("Click: corner   Drag: curve   Type: edge length   Click first point / Enter: close   "
+DRAW_HINT = ("Click: corner   Drag: curve   Alt: sharp corner after a curve   Type: edge length   "
+             "Click first point / Enter: close   "
              "Shift: 15°   Ctrl: no snap   Backspace: undo point   M: mirror   Q: shapes   Esc: cancel")
 BOX_HINT = ("Click or drag: corner to corner   Shift: square   Ctrl: no snap   "
             "Backspace: start again   M: mirror   Q: shapes   Esc: cancel")
@@ -3086,6 +3769,10 @@ REPEAT_HINTS = {
             "R: round instead   Shift: 15°   Ctrl: no snap   Click / Enter: done   RMB / Esc: no repeat"),
 }
 SNAP_PX = 12.0
+
+
+ATTACH_VERB = {'PARENT': "parent it to", 'JOIN': "join it to", 'CUT': "cut"}
+ATTACH_TO = {'PARENT': "Parent to", 'JOIN': "Join to", 'CUT': "Cut from"}
 
 
 def option_key(event):
@@ -3171,7 +3858,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     output: EnumProperty(
         name="Result", default='MESH',
         items=(('MESH', "Mesh", "A solid mesh"),
-               ('CURVE', "Curve", "An extruded curve you can keep reshaping")))
+               ('CURVE', "Curve", "An extruded curve you can keep reshaping. Round a curved surface it's "
+                                  "always a mesh: a filled curve has to stay flat")))
     bevel: FloatProperty(name="Bevel", default=0.0, min=0.0, soft_max=1.0,
                          subtype='DISTANCE', unit='LENGTH')
     bevel_segments: IntProperty(name="Bevel Segments", description="How round the bevel is",
@@ -3187,11 +3875,20 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                             default=12, min=2, max=128)
     attach: EnumProperty(
         name="Attach", default='OFF',
-        description="What to do with the object the shape was drawn on",
+        description="What to do with the object the shape was drawn on (the selected one, if Draw On is set to "
+                    "anything but Surface)",
         items=(('OFF', "Off", "Make a separate object"),
                ('PARENT', "Parent", "Make the shape a child of the object it was drawn on"),
                ('JOIN', "Join", "Merge the shape into the object it was drawn on"),
-               ('CUT', "Cut", "Cut the shape into the object it was drawn on (stays editable)")))
+               ('CUT', "Cut", "Cut the shape out of the object it was drawn on (stays editable)")))
+    edit_attach: EnumProperty(
+        name="In Edit Mode", default='AUTO',
+        description="What to do with the mesh being edited",
+        items=(('AUTO', "Auto", "Pull out of the mesh to join the shape on, push into it to cut. A shape that's off "
+                                "the mesh is added to it as a part of its own"),
+               ('JOIN', "Join", "Merge the shape into the mesh"),
+               ('CUT', "Cut", "Cut the shape out of the mesh"),
+               ('ADD', "Separate", "Add the shape to the mesh as a part of its own, not merged")))
 
     # Captured shape (filled by the modal, replayed by the redo panel).
     target: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
@@ -3204,6 +3901,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     # where wrapping starts from (the first click, in drawing coordinates)
     wrap_anchor: FloatVectorProperty(size=2, options={'HIDDEN', 'SKIP_SAVE'})
     has_wrap_anchor: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    # drawn on a plane of its own (Draw On), not on a surface: `target` is the object that was selected
+    free_plane: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    bends: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})  # it went round a curved surface (always a mesh)
     # a Text shape: set again from its words, so they can be changed here
     is_text: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
     text: StringProperty(name="Text", description="What the shape spells out", options={'SKIP_SAVE'})
@@ -3212,34 +3912,49 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.area is not None and context.area.type == 'VIEW_3D' and context.mode == 'OBJECT'
+        return context.area is not None and context.area.type == 'VIEW_3D' \
+            and context.mode in {'OBJECT', 'EDIT_MESH'}
+
+    editing = False  # drawing in Edit Mode
 
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
         target = bpy.data.objects.get(self.target) if self.target else None
+        editing = context.mode == 'EDIT_MESH'
+        if editing:
+            cuts = edit_result(self.edit_attach, self.height, self.symmetric, target, self.free_plane) == 'CUT'
+            cutting = cuts and being_edited(target)
+        else:
+            cuts = self.attach == 'CUT' and target is not None
+            cutting = cuts and not self.free_plane  # into the surface, so only one way
         if self.is_text:
             layout.prop(self, "text")
-        col = layout.column()
-        col.active = target is not None
-        col.row().prop(self, "attach", expand=True)
+        if editing:
+            layout.row().prop(self, "edit_attach", expand=True)
+        else:
+            col = layout.column()
+            col.active = target is not None
+            col.row().prop(self, "attach", expand=True)
         layout.prop(self, "height")
         row = layout.row()
-        row.active = self.attach != 'CUT' or target is None
+        row.active = not cutting or (editing and self.edit_attach == 'AUTO')
         row.prop(self, "symmetric")
-        forced = (self.attach in {'JOIN', 'CUT'} and target is not None) or self.use_wall or self.repeat != 'OFF'
-        as_mesh = self.output == 'MESH' or forced  # a curve can't be hollow, repeated or merged
+        forced = editing or (self.attach in {'JOIN', 'CUT'} and target is not None) or self.use_wall \
+            or self.repeat != 'OFF'
+        as_mesh = self.output == 'MESH' or forced or self.bends  # a curve can't be hollow, repeated, merged or bent
         row = layout.row()
         row.active = as_mesh
         row.prop(self, "taper", slider=True)
-        row = layout.row()
-        row.active = not forced
-        row.prop(self, "output")
+        if not editing:
+            row = layout.row()
+            row.active = not forced
+            row.prop(self, "output")
         layout.prop(self, "use_wall")
         if self.use_wall:
             layout.prop(self, "wall")
             row = layout.row()
-            row.active = not self.symmetric and not (self.attach == 'CUT' and target is not None)
+            row.active = not self.symmetric and not cuts
             row.prop(self, "floor")
         layout.row().prop(self, "repeat", expand=True)
         if self.repeat != 'OFF':
@@ -3253,7 +3968,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             else:
                 layout.prop(self, "repeat_centre")
                 layout.prop(self, "repeat_angle")
-        if target is not None:
+        if target is not None and not self.free_plane:
             row = layout.row()
             row.active = bool(self.surface_material)
             row.prop(self, "use_surface_material")
@@ -3268,7 +3983,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 row.active = as_mesh
                 row.prop(self, "wrap_detail")
         row = layout.row()
-        row.active = as_mesh and not (self.symmetric and self.attach != 'CUT')
+        row.active = as_mesh and not (self.symmetric and not cutting)
         row.prop(self, "fillet")
         if self.fillet > 0:
             row = layout.row()
@@ -3316,7 +4031,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 pts, extra = words[0], words[1:]
             else:
                 self.report({'WARNING'}, "No letters to draw, so the text is as it was")
-        if len(pts) < 3 and not (len(pts) == 2 and any(p["smooth"] for p in pts)):
+        if not outline_ok(pts):
             self.report({'WARNING'}, "A shape needs at least 3 points")
             return {'CANCELLED'}
         frame = plane_frame(self.plane_origin, self.plane_normal, self.plane_xaxis)
@@ -3335,6 +4050,15 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
         target = bpy.data.objects.get(self.target) if self.target else None
         attach = self.attach if target is not None else 'OFF'
+        free = getattr(self, "free_plane", False)
+        home, how = None, ''
+        if context.mode == 'EDIT_MESH':  # it goes into the mesh being edited
+            home = edited_object(context, target)
+            how = edit_result(self.edit_attach, self.height, self.symmetric, target, free)
+            attach = 'CUT' if how == 'CUT' and home is target else 'OFF'
+        elif free and target is None and self.attach != 'OFF':
+            self.report({'WARNING'}, f"No object was selected to {ATTACH_VERB[self.attach]}, so the shape is an object "
+                                     "of its own")
         if attach in {'JOIN', 'CUT'} and target.type != 'MESH':
             self.report({'WARNING'}, f"{target.name} isn't a mesh, so the shape was only parented")
             attach = 'PARENT'
@@ -3343,18 +4067,48 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                         f"{target.name} shares its mesh with other objects, so the shape was only parented")
             attach = 'PARENT'
         wall = self.wall if getattr(self, "use_wall", False) else 0.0
-        floor = getattr(self, "floor", 0.0)
+        floor = 0.0 if 'CUT' in {attach, how} else getattr(self, "floor", 0.0)  # a hollow cut is a groove
         # a curve can't be hollow, or merge copies that overlap
-        output = 'MESH' if attach in {'JOIN', 'CUT'} or wall > 0 or rep is not None else self.output
+        output = 'MESH' if attach in {'JOIN', 'CUT'} or wall > 0 or rep is not None or home is not None \
+            else self.output
         height = self.height
-        symmetric = self.symmetric and attach != 'CUT'  # a cut always goes into the surface
+        on = None if free else target  # the object whose surface it's on
+        into_surface = attach == 'CUT' and on is not None
+        symmetric = self.symmetric and not into_surface  # a cut into a surface only goes one way
         lift = 0.0
         if attach == 'CUT':
+            name = "Cut"
+        if into_surface:
             # Always cut inwards, and start the cutter a hair outside the surface
             # so the boolean never has to deal with coincident faces.
             lift = max(1e-3, abs(height) * 1e-3)
             height = -(abs(height) + lift)
-            name = "Cut"
+        elif free and {'JOIN', 'CUT'} & {attach, how} and not symmetric and abs(height) > 1e-6:
+            # The plane may lie right on a face (the 3D cursor snapped to one): start a hair behind
+            # it, so rounding can't leave a film over a cut, or a gap under a join
+            back = math.copysign(join_depth(home or target, self.plane_origin), height)
+            lift, height = -back, height + back
+
+        mat = frame @ Matrix.Translation((cx, cy, lift))
+        local_rings = [[(shift(s[0]), s[1], s[2]) for s in r] for r in rings]
+        everything = [q[0] for ring in local_rings for q in ring]
+        if getattr(self, "has_wrap_anchor", False):
+            anchor = shift(tuple(self.wrap_anchor))
+        else:
+            anchor = (0.0, 0.0)  # the shape's middle
+        wrap = make_wrap(on) if self.wrap and on is not None else None
+        method = getattr(self, "wrap_method", 'WALK')
+        smap = map_for(wrap, mat, anchor, lift, method)
+        if smap is not None:
+            step = wrap_spacing_xy(everything, 24)
+            edge = [q for ring in local_rings for q in resample_ring(ring, step)]
+            if smap.flat([(q[0][0] - anchor[0], q[0][1] - anchor[1]) for q in edge]):
+                smap = None  # all on one flat face: nothing to bend, keep the mesh light
+        wrap = wrap if smap is not None else None
+        self.bends = wrap is not None
+        if self.bends and output == 'CURVE':
+            output = 'MESH'  # Blender only fills flat curves
+            self.report({'INFO'}, "A filled curve has to stay flat, so on this curved surface the shape is a mesh")
 
         if output == 'CURVE':
             local_pts = [{"co": shift(p["co"]), "h_in": shift(p["h_in"]),
@@ -3364,33 +4118,32 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             # Curve extrusion is symmetric, so lift it by half the height (unless that's the point).
             mat = frame @ Matrix.Translation((cx, cy, 0.0 if symmetric else self.height * 0.5))
         else:
-            mat = frame @ Matrix.Translation((cx, cy, lift))
-            local_rings = [[(shift(s[0]), s[1], s[2]) for s in r] for r in rings]
-            everything = [q[0] for ring in local_rings for q in ring]
-            if getattr(self, "has_wrap_anchor", False):
-                anchor = shift(tuple(self.wrap_anchor))
-            else:
-                anchor = (0.0, 0.0)  # the shape's middle
-            wrap = make_wrap(target) if self.wrap and target is not None else None
-            method = getattr(self, "wrap_method", 'WALK')
-            smap = map_for(wrap, mat, anchor, lift, method)
-            if smap is not None:
-                step = wrap_spacing_xy(everything, 24)
-                edge = [q for ring in local_rings for q in resample_ring(ring, step)]
-                if smap.flat([(q[0][0] - anchor[0], q[0][1] - anchor[1]) for q in edge]):
-                    smap = None  # all on one flat face: nothing to bend, keep the mesh light
-            wrap = wrap if smap is not None else None
             spacing = wrap_spacing_xy(everything, self.wrap_detail) if wrap is not None else 0.0
+            if not symmetric and on is not None and (attach == 'JOIN' or (how == 'JOIN' and home is target)):
+                into = join_depth(target, self.plane_origin)
+                if wrap is not None:
+                    # its base lies on the bumps of the surface, not in them: joined like that,
+                    # every hollow under it is left as a tiny bubble
+                    into = max(into, spacing * 0.25, abs(height) * 1e-3)
+                elif self.fillet > 0:
+                    into = 0.0  # (`sink` has it well inside already)
+                if into and (height > 1e-6 or height < -2 * into) \
+                        and is_closed(target, context.evaluated_depsgraph_get()):
+                    lift = -into
+                    height += into  # its top stays where it is
+                    mat = frame @ Matrix.Translation((cx, cy, lift))
             data = build_mesh(name, local_rings[0], height, free_edges_only=self.bevel_free_only, taper=self.taper,
                               symmetric=symmetric, fillet=self.fillet, fillet_segments=self.fillet_segments,
-                              spacing=spacing, overshoot=cut_overshoot(height, spacing) if attach == 'CUT' else 0.0,
-                              sink=target is not None, holes=local_rings[1:], wall=wall, floor=floor)
+                              spacing=spacing, overshoot=cut_overshoot(height, spacing) if into_surface else 0.0,
+                              sink=on is not None, holes=local_rings[1:], wall=wall, floor=floor)
             if wrap is not None:
-                wrap_mesh(data, mat, smap, anchor, lift)
+                wrap_mesh(data, mat, smap, anchor, lift, cutter=into_surface)
             wrapped_on = target.name if wrap is not None else ""
+        if home is not None:
+            return self._into_mesh(context, home, bpy.data.objects.new(name, data), mat, how)
 
         surface = bpy.data.materials.get(getattr(self, "surface_material", "")) \
-            if target is not None and getattr(self, "use_surface_material", False) else None
+            if on is not None and getattr(self, "use_surface_material", False) else None
         if surface is not None:
             data.materials.append(surface)
 
@@ -3403,22 +4156,15 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             curve = output == 'CURVE'
             store_outline(obj, local_pts, self.height if curve else height, output, self.resolution,
                           self.bevel_free_only, self.bevel, self.bevel_segments,
-                          -self.height * 0.5 if curve and not symmetric else 0.0, attach == 'CUT',
+                          -self.height * 0.5 if curve and not symmetric else 0.0, into_surface,
                           self.taper, symmetric, fillet=self.fillet, fillet_segments=self.fillet_segments,
                           wrap_target="" if curve else wrapped_on, wrap_detail=self.wrap_detail, lift=lift,
                           wrap_anchor=(0.0, 0.0) if curve else anchor,
                           wrap_method=getattr(self, "wrap_method", 'WALK'),
-                          sink=target is not None, holes=local_holes, wall=wall, floor=floor, repeat=rep)
+                          sink=on is not None, holes=local_holes, wall=wall, floor=floor, repeat=rep,
+                          free_cut=attach == 'CUT' and free)
         if output == 'MESH' and self.bevel > 0 and abs(height) > 1e-6:
-            mod = obj.modifiers.new("Bevel", 'BEVEL')
-            mod.width = self.bevel
-            mod.segments = self.bevel_segments
-            if self.bevel_free_only:
-                # Edge weights from build_mesh: base rim 0, everything else 1.
-                mod.limit_method = 'WEIGHT'
-            else:
-                mod.limit_method = 'ANGLE'
-            mod.harden_normals = False
+            add_bevel(obj, self.bevel, self.bevel_segments, self.bevel_free_only)
 
         result = obj
         if attach == 'PARENT':
@@ -3432,11 +4178,12 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             match_materials(mod, obj)
             mod.show_viewport = False  # judge the object as it is, before this cut
             pick_solver(mod, target, context.evaluated_depsgraph_get())
+            mod.use_self = self.bends and folds(obj.data)  # without it, Exact can take the whole object away
             mod.show_viewport = True
             mod.object = obj
             result = target
         elif attach == 'JOIN':
-            if join_into(context, obj, target):
+            if join_into(context, obj, target, self.bends):
                 result = target
             else:
                 self.report({'WARNING'}, "Couldn't merge the shape, so it was parented instead")
@@ -3448,6 +4195,34 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         context.view_layer.objects.active = result
         if attach == 'CUT':
             obj.hide_set(True)  # out of the way (and out of the next ray cast)
+        return {'FINISHED'}
+
+    def _into_mesh(self, context, home, obj, mat, how):
+        """Edit Mode: the shape goes straight into the mesh being edited."""
+        if self.bevel > 0 and abs(self.height) > 1e-6:
+            add_bevel(obj, self.bevel, self.bevel_segments, self.bevel_free_only)
+        if how != 'ADD' and home.data.shape_keys is not None:
+            if how == 'CUT':
+                me = obj.data
+                bpy.data.objects.remove(obj)
+                bpy.data.meshes.remove(me)
+                self.report({'WARNING'}, f"{home.name} has shape keys, which a cut would break, so nothing was cut")
+                return {'CANCELLED'}
+            self.report({'WARNING'}, f"{home.name} has shape keys, which joining would break, so the shape was "
+                                     "added without merging it")
+            how = 'ADD'
+        if abs(self.height) <= 1e-6:
+            how = 'ADD'  # flat: nothing to join or cut with
+        material = getattr(self, "surface_material", "") if getattr(self, "use_surface_material", False) else ""
+        missed = how == 'CUT' and self.edit_attach == 'AUTO' and getattr(self, "free_plane", False)
+        did = into_edit_mesh(context, home, obj, mat, how, material, self.bends, add_missed=missed)
+        if missed and did == 'ADD':
+            self.report({'INFO'}, "It didn't reach the mesh being edited, so it was added as a part of its own")
+        elif did == 'NONE':
+            self.report({'INFO'}, "The cut didn't reach the mesh being edited")
+        elif did == 'FAILED':
+            self.report({'WARNING'}, "Blender couldn't merge that shape cleanly, so the mesh is as it was. Try it "
+                                     "with Wrap to Surface off, or a little bigger or smaller")
         return {'FINISHED'}
 
     # -- modal state helpers ---------------------------------------------
@@ -3462,32 +4237,46 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         return origin, direction
 
     def _pick_plane(self, context, mouse):
-        """Plane under the mouse: a face (if enabled and hit) or the ground.
+        """The plane to draw on: the face under the mouse (or the ground), or the one Draw On is set to.
 
         Returns (plane, face, object) where face is the hit polygon's
-        world-space corners (for the highlight); face and object are None on
-        the ground.
+        world-space corners (for the highlight); face and object are None off
+        a surface.
         """
-        s = self._settings(context)
-        origin, direction = self._ray(context, mouse)
-        if s.on_surface:
+        choice = self._settings(context).draw_on
+        if choice == 'SURFACE':
+            origin, direction = self._ray(context, mouse)
             dg = context.evaluated_depsgraph_get()
-            hit, loc, nor, idx, ob, mat = context.scene.ray_cast(dg, origin, direction)
+            hit, loc, nor, idx, ob, mat = cast(context, dg, origin, direction)
             if hit:
                 n = nor.normalized()
                 if n.dot(direction) > 0:
                     n = -n
-                return self._make_plane(loc, n), self._face_coords(dg, ob, idx, mat), ob.original
+                face = self._face_coords(dg, ob, idx, mat)
+                return self._make_plane(on_face(loc, n, face), n), face, ob.original
         self.hover_material = ""
-        return self._make_plane(Vector((0, 0, 0)), Vector((0, 0, 1))), None, None
+        return set_plane(context, choice), None, None
 
     def _face_coords(self, dg, ob, idx, mat):
         """The hit face's corners in world space (and its material in self.hover_material)."""
-        key = (ob.name, idx, tuple(tuple(r) for r in mat))
+        key = (ob.name, idx, tuple(tuple(r) for r in mat), _CHANGES[0])
         if getattr(self, "_face_cache", (None,))[0] == key:
             self.hover_material = self._face_cache[2]
             return self._face_cache[1]
         coords, material = None, ""
+        if being_edited(ob.original):
+            ob = ob.original
+            bm = bmesh.from_edit_mesh(ob.data)
+            bm.faces.ensure_lookup_table()
+            if 0 <= idx < len(bm.faces):
+                face = bm.faces[idx]
+                coords = [mat @ v.co for v in face.verts]
+                if face.material_index < len(ob.material_slots):
+                    m = ob.material_slots[face.material_index].material
+                    material = m.name if m is not None else ""
+            self._face_cache = (key, coords, material)
+            self.hover_material = material
+            return coords
         ob_eval = ob.evaluated_get(dg)
         try:
             me = ob_eval.to_mesh()
@@ -3530,15 +4319,14 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     def _mouse_local(self, context, mouse, event, plane=None, snap=True):
         o, n, _x = plane or self.plane
-        origin, direction = self._ray(context, mouse)
         smap = getattr(self, "smap", None)
-        hit = smap.ray(origin, direction) if smap is not None and (plane is None or plane is self.plane) \
+        hit = smap.ray(*self._ray(context, mouse)) if smap is not None and (plane is None or plane is self.plane) \
             else None
         if hit is not None:  # on the surface: exactly where it was clicked
             du, dv = smap.coords(hit)
             xy = (self.wrap_anchor[0] + du, self.wrap_anchor[1] + dv)
         else:
-            hit = geometry.intersect_line_plane(origin, origin + direction, o, n)
+            hit = plane_hit(context, mouse, o, n)
             if hit is None:
                 return None
             xy = self._to_local(hit, plane)
@@ -3624,12 +4412,31 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return smap.place(xy[0] - self.wrap_anchor[0], xy[1] - self.wrap_anchor[1], z)
         return self._to_world(xy, plane) + plane[1] * z
 
+    def _lock_plane(self, context, plane, xy):
+        """The first click settles what the shape is on. Returns the click, in the plane's coordinates."""
+        self.plane = plane
+        self.locked_face = self.hover_face
+        self.free_plane = self._settings(context).draw_on != 'SURFACE'
+        # On a plane of its own, joins and cuts are with the selected object (in Edit Mode, with the
+        # mesh being edited anyway)
+        on = self.hover_target if not self.free_plane else None if self.editing else selected_object(context)
+        self.locked_target = on.name if on else ""
+        self.locked_material = getattr(self, "hover_material", "") if on else ""
+        xy = self._lock_on_snap(xy)
+        self._lock_wrap(context, xy)
+        return xy
+
+    def _out_of_reach(self, context):
+        if self.plane is None:
+            choice = self._settings(context).draw_on
+            self.report({'WARNING'}, OUT_OF_REACH.get(choice, GROUND_OUT_OF_REACH))
+
     def _lock_wrap(self, context, xy):
         """Once the shape is on an object: if its surface is curved there, get ready to wrap
         the shape round it, starting from this first click."""
         self.wrapper = self.smap = None
         self.wrap_anchor = tuple(xy)
-        if self.wrap and self.locked_target:
+        if self.wrap and self.locked_target and not self.free_plane:
             target = bpy.data.objects.get(self.locked_target)
             w = make_wrap(target) if target is not None else None
             if w is not None and w.tree is not None:
@@ -3663,7 +4470,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         return resample_ring(samples, wrap_spacing_xy([q[0] for q in samples], 48), closed)
 
     def _near_first(self, context, mouse):
-        if len(self.pts) < 3 and not (len(self.pts) == 2 and any(p["smooth"] for p in self.pts)):
+        if not outline_ok(self.pts):
             return False
         px = self._to_px(context, self._pos(self.pts[0]["co"], 0.0))
         return px is not None and (px - Vector(mouse)).length < CLOSE_PX
@@ -3705,9 +4512,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return None
         last = self.pts[-1]["co"]
         mouse = (event.mouse_region_x, event.mouse_region_y)
-        o, n, _x = self.plane
-        origin, direction = self._ray(context, mouse)
-        hit = geometry.intersect_line_plane(origin, origin + direction, o, n)
+        hit = plane_hit(context, mouse, *self.plane[:2])
         if hit is None:
             return None
         aim = self._to_local(hit)
@@ -3730,6 +4535,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     def _refresh_hover(self, context, event):
         self.hover, self.hover_plane = self._hover_point(context, event)
+        self.sharp = self._alt(event)
         if self.len_typed:
             typed = self._typed_point(context, event)
             if typed is not None:
@@ -3741,8 +4547,33 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     def _place_typed(self, context, event):
         xy = self._typed_point(context, event)
         if xy is not None and not _same(xy, self.pts[-1]["co"]):
-            self.pts.append({"co": xy, "h_in": xy, "h_out": xy, "smooth": False})
+            self._add_point(event, xy)
         self._set_len_typed(context, event, "")
+
+    @staticmethod
+    def _alt(event):
+        """Is Alt held? (On its own press and release too.)"""
+        return event.value == 'PRESS' if event.type in {'LEFT_ALT', 'RIGHT_ALT'} else event.alt
+
+    def _leave_straight(self, event):
+        """With Alt held the next edge leaves the last point straight, however it was dragged.
+        Returns the point as it was (None if nothing changed)."""
+        was = self.pts[-1] if self.pts and self._alt(event) else None
+        if was is None or straight_on(was) is was:
+            return None
+        self.pts[-1] = straight_on(was)
+        return was
+
+    def _add_point(self, event, xy):
+        was = self._leave_straight(event)
+        self.pts.append({"co": xy, "h_in": xy, "h_out": xy, "smooth": False})
+        if was is not None:
+            self.pts[-1]["before"] = was  # Backspace puts the last point back as it was
+
+    def _undo_point(self):
+        was = self.pts.pop().get("before")
+        if was is not None:
+            self.pts[-1] = was
 
     # -- quick shapes (rectangle / circle) ----------------------------------
 
@@ -3865,14 +4696,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return
         xy, plane = self._hover_point(context, event)
         if xy is None:
+            self._out_of_reach(context)
             return
         if not self.rings_done:  # the first outline picks the surface; more go on the same one
-            self.plane = plane
-            self.locked_face = self.hover_face
-            self.locked_target = self.hover_target.name if self.hover_target else ""
-            self.locked_material = getattr(self, "hover_material", "") if self.hover_target else ""
-            xy = self._lock_on_snap(xy)
-            self._lock_wrap(context, xy)
+            xy = self._lock_plane(context, plane, xy)
             self.mirror_at = None  # through the shape's middle, once it has a size
         self.q_anchor = xy
         self.q_end = xy
@@ -3926,17 +4753,34 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     # -- height --------------------------------------------------------------
 
     def _raw_height(self, context, mouse):
+        """How far along the normal the mouse is, or None where that's anywhere (the way out to
+        infinity). Only good for telling how far it has moved since _hold_height."""
         n = self.ex_normal
         anchor = self.ex_base
+        if self.height_end_on:  # the arrow is just a dot: use vertical mouse travel instead
+            p0 = view3d_utils.region_2d_to_location_3d(context.region, context.region_data, (0, 0), anchor)
+            p1 = view3d_utils.region_2d_to_location_3d(context.region, context.region_data, (0, 1), anchor)
+            return mouse[1] * (p1 - p0).length
         origin, direction = self._ray(context, mouse)
-        if abs(direction.normalized().dot(n)) < 0.985:
-            res = geometry.intersect_line_line(anchor, anchor + n, origin, origin + direction)
-            if res is not None:
-                return (res[0] - anchor).dot(n)
-        # Looking straight down the normal: use vertical mouse travel instead.
-        p0 = view3d_utils.region_2d_to_location_3d(context.region, context.region_data, (0, 0), anchor)
-        p1 = view3d_utils.region_2d_to_location_3d(context.region, context.region_data, (0, 1), anchor)
-        return mouse[1] * (p1 - p0).length
+        if abs(direction.normalized().dot(n)) >= END_ON:
+            return None
+        res = geometry.intersect_line_line(anchor, anchor + n, origin, origin + direction)
+        return (res[0] - anchor).dot(n) if res is not None else None
+
+    def _hold_height(self, context, mouse, h):
+        """Carry on from height h, wherever the mouse is now, in the view as it is now."""
+        rv3d = context.region_data
+        self.height_view = rv3d.perspective_matrix.copy()
+        # How the mouse is read is settled once for a view: changing over halfway through a move
+        # would make the height jump
+        ways = [rv3d.view_matrix.inverted().col[2].xyz.normalized()]
+        px = self._to_px(context, self.ex_base)
+        if px is not None:
+            ways.append(self._ray(context, px)[1].normalized())
+        self.height_end_on = any(abs(w.dot(self.ex_normal)) >= END_ON for w in ways)
+        raw = self._raw_height(context, mouse)
+        self.height_zero = raw - h if raw is not None else None
+        self.height_free = h
 
     def _update_height(self, context, event):
         if self.typed:
@@ -3945,19 +4789,43 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 return
         else:
             mouse = (event.mouse_region_x, event.mouse_region_y)
-            h = self._raw_height(context, mouse) - self.height_zero
+            if context.region_data.perspective_matrix != self.height_view:
+                self._hold_height(context, mouse, self.height_free)  # turning the view mustn't change it
+            raw = self._raw_height(context, mouse)
+            if raw is not None and self.height_zero is None:
+                self.height_zero = raw - self.height_free
+            h = self.height_free = raw - self.height_zero if raw is not None else self.height_free
             s = self._settings(context)
             if s.use_snap and not event.ctrl:
                 h = snap_value(h, s.snap_step)
-        if self.attach == 'CUT' and self.locked_target:
+        if self._always_cuts():
             h = -abs(h)  # a cut always goes into the surface, whichever way you drag
         self.cur_height = h
+
+    def _always_cuts(self):
+        """Set to cut whatever it's drawn on, so it can only go inwards."""
+        if not getattr(self, "locked_target", "") or self.free_plane:
+            return False
+        if self.editing:
+            return self.edit_attach == 'CUT' and being_edited(bpy.data.objects.get(self.locked_target))
+        return self.attach == 'CUT'
+
+    def _edit_result(self):
+        """In Edit Mode, what the shape being pulled up will do to the mesh."""
+        target = bpy.data.objects.get(self.locked_target) if self.locked_target else None
+        return edit_result(self.edit_attach, self.cur_height, self.cur_symmetric, target, self.free_plane)
+
+    def _extrude_hint(self):
+        on_it = self.editing and self.edit_attach == 'AUTO' and (
+            self.free_plane or (self.locked_target and being_edited(bpy.data.objects.get(self.locked_target))))
+        return ("Pull out: join   Push in: cut   " if on_it else "") + EXTRUDE_HINT
 
     # -- modal -----------------------------------------------------------
 
     def invoke(self, context, event):
         if context.space_data.type != 'VIEW_3D':
             return {'CANCELLED'}
+        self.editing = context.mode == 'EDIT_MESH'
         self.pts = []
         self.rings_done = []  # outlines already closed, when adding holes / pieces (H)
         self.mirror_at = None     # where the mirror line runs through (the first click)
@@ -3976,6 +4844,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.locked_face = None
         self.hover_target = None
         self.locked_target = ""
+        self.free_plane = False
         self.stage = 'DRAW'
         self.lmb_down = False
         self.press_px = None
@@ -3983,7 +4852,9 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.len_typed = ""
         self.cur_height = 0.0
         self.anchor_xy = (0.0, 0.0)
-        self.height_zero = 0.0
+        self.height_zero = self.height_free = 0.0
+        self.height_view = None  # the view the height is measured in
+        self.height_end_on = False
         self.closing = False
         self.axis = None
         self.mode = self._settings(context).mode
@@ -4036,7 +4907,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     def _floored(self):
         """Does the hollow shape being pulled up get a floor? (Not both ways, and not a cut.)"""
-        cutting = self.attach == 'CUT' and bool(getattr(self, "locked_target", ""))
+        cutting = self._edit_result() == 'CUT' if self.editing else bool(self.locked_target) and self.attach == 'CUT'
         return self.floor > 1e-9 and not self.cur_symmetric and not cutting
 
     def _inner_rings(self, bases):
@@ -4160,9 +5031,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         self.rep_typed = ""
         self.snap_kind = self.snap_world = None
         if not self.typed:
-            self.height_zero = self._raw_height(context, (event.mouse_region_x, event.mouse_region_y)) \
-                - self.cur_height
-        context.workspace.status_text_set(EXTRUDE_HINT)
+            self._hold_height(context, (event.mouse_region_x, event.mouse_region_y), self.cur_height)
+        context.workspace.status_text_set(self._extrude_hint())
 
     def _rep_centre_at(self, context, event):
         """The centre under the mouse, on the drawing: snapped to the spots _rep_measure found,
@@ -4341,25 +5211,25 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
     def _press(self, context, event):
         mouse = (event.mouse_region_x, event.mouse_region_y)
         if self._near_first(context, mouse):
+            self._leave_straight(event)
             self._start_extrude(context, event)
             return
         xy, plane = self._hover_point(context, event)
         if xy is None:
+            self._out_of_reach(context)
             return
         if self.plane is None:
-            self.plane = plane
-            self.locked_face = self.hover_face
-            self.locked_target = self.hover_target.name if self.hover_target else ""
-            self.locked_material = getattr(self, "hover_material", "") if self.hover_target else ""
-            xy = self._lock_on_snap(xy)
-            self._lock_wrap(context, xy)
+            xy = self._lock_plane(context, plane, xy)
             self.mirror_at = tuple(xy) if self._settings(context).mirror != 'OFF' else None
         if self.pts and _same(self.pts[-1]["co"], xy):
             # Clicking the last point again: allow dragging out its handles.
+            self._leave_straight(event)
+            self.pull_from = self.pts[-1]
             self.lmb_down = True
             self.press_px = Vector(mouse)
             return
-        self.pts.append({"co": xy, "h_in": xy, "h_out": xy, "smooth": False})
+        self._add_point(event, xy)
+        self.pull_from = None
         m = self._half(context, self.pts)
         if m is not None and len(self.pts) > 1 and on_mirror(xy, *m) and \
                 any(not on_mirror(q["co"], *m) for q in self.pts):
@@ -4375,11 +5245,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         xy = self._mouse_local(context, mouse, event)
         if xy is None:
             return
-        p = self.pts[-1]
-        co = p["co"]
-        p["h_out"] = xy
-        p["h_in"] = (2 * co[0] - xy[0], 2 * co[1] - xy[1])
-        p["smooth"] = not _same(xy, co)
+        self.pts[-1] = pull_handles(self.pull_from or self.pts[-1], xy, self._alt(event),
+                                    again=self.pull_from is not None)
 
     def _start_extrude(self, context, event, mirror=True):
         self.len_typed = ""
@@ -4410,11 +5277,10 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if self.smap is not None:
             self.ex_base, self.ex_normal = self.smap.point(self.anchor_xy[0] - self.wrap_anchor[0],
                                                            self.anchor_xy[1] - self.wrap_anchor[1])
-        mouse = (event.mouse_region_x, event.mouse_region_y)
-        self.height_zero = self._raw_height(context, mouse)
+        self._hold_height(context, (event.mouse_region_x, event.mouse_region_y), 0.0)
         self.cur_height = 0.0
         self.typed = ""
-        context.workspace.status_text_set(EXTRUDE_HINT)
+        context.workspace.status_text_set(self._extrude_hint())
 
     def _finish(self, context):
         self._cleanup(context)
@@ -4507,7 +5373,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             return self._modal_quick(context, event)
 
         if self.stage == 'DRAW':
-            if t == 'MOUSEMOVE' or (t in {'LEFT_SHIFT', 'RIGHT_SHIFT'} and typing_len):
+            if t in {'MOUSEMOVE', 'LEFT_ALT', 'RIGHT_ALT'} or (t in {'LEFT_SHIFT', 'RIGHT_SHIFT'} and typing_len):
                 if self.lmb_down:
                     self._drag(context, event)
                 self._refresh_hover(context, event)
@@ -4524,14 +5390,14 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 elif v == 'RELEASE':
                     self.lmb_down = False
             elif t in {'RET', 'NUMPAD_ENTER', 'SPACE'} and v == 'PRESS':
-                n = len(self.pts)
-                if n >= 3 or (n == 2 and any(p["smooth"] for p in self.pts)):
+                if outline_ok(self.pts):
+                    self._leave_straight(event)
                     self._start_extrude(context, event)
                 elif self.rings_done:
                     self._back_to_height(context, event)
             elif v == 'PRESS' and (t == 'BACK_SPACE' or (t == 'Z' and event.ctrl)):
                 if self.pts:
-                    self.pts.pop()
+                    self._undo_point()
                     if not self.pts and not self.rings_done:
                         self.plane = None
                         self.wrapper = self.smap = None
@@ -4586,7 +5452,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         elif t in {'LEFT_CTRL', 'RIGHT_CTRL'}:
             self._update_height(context, event)
         elif v == 'PRESS' and t == 'B':
-            if self.attach == 'CUT' and self.locked_target:
+            if self._always_cuts():
                 self.report({'INFO'}, "A cut always goes one way, into the surface")
             else:
                 self.cur_symmetric = not self.cur_symmetric
@@ -4596,6 +5462,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
         if self.stage == 'EXTRUDE':
             shown = typed_label(context, self.typed)[:-1] if self.typed else format_length(context, self.cur_height)
             extra = "   Both ways" if self.cur_symmetric else ""
+            if self.editing and abs(self.cur_height) > 1e-6:
+                extra += {'JOIN': "   Join", 'CUT': "   Cut", 'ADD': "   Separate part"}[self._edit_result()]
+            elif self.free_plane and not self.editing and self.attach != 'OFF':
+                extra += f"   {ATTACH_TO[self.attach]} {self.locked_target}" if self.locked_target \
+                    else f"   Nothing selected to {ATTACH_VERB[self.attach]}"
             if abs(self.cur_taper - 1.0) > 1e-6:
                 extra += f"   Taper: {round(self.cur_taper * 100)}%"
             if self.use_wall:
@@ -4613,6 +5484,8 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
 
     def _preview_points(self):
         pts = [dict(p) for p in self.pts]
+        if self.stage == 'DRAW' and pts and not self.lmb_down and getattr(self, "sharp", False):
+            pts[-1] = straight_on(pts[-1])
         if self.stage == 'DRAW' and self.hover is not None and not self.lmb_down and not self.closing:
             if not pts or not _same(pts[-1]["co"], self.hover):
                 pts.append({"co": self.hover, "h_in": self.hover, "h_out": self.hover, "smooth": False})
@@ -4842,7 +5715,7 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             # tapered about the middle of everything (copies too), as it's built
             ax, ay = bounds_center([s[0] for b in bases for s in b]) if repeating else self.anchor_xy
             as_mesh = self.output == 'MESH' or (self.locked_target and self.attach in {'JOIN', 'CUT'}) \
-                or self.use_wall or repeating
+                or self.use_wall or repeating or self.editing or self._bent(drawn)
             taper = self.cur_taper if as_mesh else 1.0  # curves don't taper
             # A cog or star has dozens of corners: a few guides read better than a cage. Lots of
             # outlines (a grid of copies) get them on a handful only
@@ -4939,10 +5812,13 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
             # handles
             hl = []
             hp = []
-            for p in self.pts:
-                if p["smooth"]:
-                    hl += [to_w(p["h_in"]), to_w(p["h_out"])]
-                    hp += [to_w(p["h_in"]), to_w(p["h_out"])]
+            sharp = getattr(self, "sharp", False) and not self.lmb_down
+            for i, p in enumerate(self.pts):
+                p = straight_on(p) if sharp and i == len(self.pts) - 1 else p
+                for h in (p["h_in"], p["h_out"]):
+                    if not _same(h, p["co"]):
+                        hl += [to_w(h), to_w(p["co"])]
+                        hp.append(to_w(h))
             _draw_lines(hl, COL_HANDLE, 1.5)
             _draw_points(hp, COL_HANDLE, 6.0)
             corners = [to_w(p["co"]) for p in self.pts[1:]]
@@ -4951,6 +5827,11 @@ class VIEW3D_OT_shape_draw(bpy.types.Operator):
                 _draw_points([to_w(self.pts[0]["co"])], COL_FIRST, 13.0 if self.closing else 9.0)
             if self.hover is not None and not self.closing and not self.lmb_down:
                 _draw_hover(to_w(self.hover), self.snap_kind)
+
+    def _bent(self, rings):
+        """Do these outlines go round a curved surface or over an edge, rather than lie on one flat face?"""
+        smap, at = getattr(self, "smap", None), self.wrap_anchor
+        return smap is not None and not smap.flat([(q[0][0] - at[0], q[0][1] - at[1]) for r in rings for q in r])
 
     def _rep_marker(self):
         """Where the repeat being placed is shown: its centre, or the next one in the row's middle."""
@@ -5275,13 +6156,13 @@ def _draw_idle():
     context = bpy.context
     if _RUNNING[0] or context.area is None or context.area.as_pointer() != _IDLE.area:
         return
-    if _IDLE.hover_plane is None or context.mode != 'OBJECT':
+    if _IDLE.hover_plane is None or context.mode not in {'OBJECT', 'EDIT_MESH'}:
         return
     try:
-        tool = context.workspace.tools.from_space_view3d_mode('OBJECT', create=False)
+        tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
     except Exception:
         tool = None
-    if tool is None or tool.idname != ShapeDrawTool.bl_idname:
+    if tool is None or tool.idname not in {ShapeDrawTool.bl_idname, ShapeDrawEditTool.bl_idname}:
         return
     gpu.state.blend_set('ALPHA')
     gpu.state.depth_test_set('NONE')
@@ -5397,8 +6278,8 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
         best, best_d, best_r = None, PICK_PX, self.ring_i
         for r, ring in enumerate(self.outlines):
             for i, q in enumerate(ring):
-                if q["smooth"]:
-                    for kind, key in (('IN', "h_in"), ('OUT', "h_out")):
+                for kind, key in (('IN', "h_in"), ('OUT', "h_out")):
+                    if not _same(q[key], q["co"]):
                         px = self._to_px(context, q[key])
                         if px is not None and (px - m).length < best_d:
                             best, best_d, best_r = (kind, i), (px - m).length, r
@@ -5534,6 +6415,11 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
             self.report({'WARNING'}, "No shape to edit here: point at a shape drawn with Shape Draw 0.2+, "
                                      "or select one")
             return {'CANCELLED'}
+        made = int(self.ob[OUTLINE_KEY].get("verts", 0))
+        if made and self.ob.type == 'MESH' and len(self.ob.data.vertices) != made:
+            self.report({'WARNING'}, f"{self.ob.name}'s mesh has been changed since it was drawn (in Edit Mode, or by "
+                                     "a join), and editing its outline would undo that")
+            return {'CANCELLED'}
         if context.view_layer.objects.get(self.ob.name) is not None and not self.ob.hide_get():
             for o in context.selected_objects:
                 o.select_set(False)
@@ -5574,10 +6460,19 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
 
     def _check_cut_solvers(self, context):
         """A Manifold cut stops cutting, without a word, if the object it's in has been opened
-        up since. Put any such cut back on Exact."""
+        up since. Put any such cut back on Exact. And Exact has to know if the shape now goes
+        through itself, or doesn't any more."""
+        folded = None
         for ob in context.scene.objects:
             for mod in getattr(ob, "modifiers", []):
-                if mod.type == 'BOOLEAN' and mod.object is self.ob and mod.solver == 'MANIFOLD':
+                if mod.type != 'BOOLEAN' or mod.object is not self.ob:
+                    continue
+                if folded is None:
+                    wrapped = self.ob.get(OUTLINE_KEY, {}).get("wrap_target")
+                    folded = bool(wrapped) and folds(self.ob.data)
+                if mod.use_self != folded:
+                    mod.use_self = folded
+                if mod.solver == 'MANIFOLD':
                     mod.show_viewport = False
                     try:
                         closed = is_closed(ob, context.evaluated_depsgraph_get())
@@ -5599,7 +6494,7 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
                           self.d["free_only"], self.d["bevel"], self.d["bevel_segments"],
                           self.d["base_z"], self.d["cut"], self.d["taper"], self.d["symmetric"],
                           **outline_extra(self.d))
-            if self.d["cut"]:
+            if self.d["cut"] or self.d["free_cut"]:
                 self._check_cut_solvers(context)
             if self.ob.data is not self.original_data and self.original_data.users == 0:
                 if isinstance(self.original_data, bpy.types.Mesh):
@@ -5738,9 +6633,11 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
                     else:
                         mine, other = ("h_in", "h_out") if kind == 'IN' else ("h_out", "h_in")
                         q[mine] = xy
-                        if not event.alt:  # keep the curve smooth through the point (Alt breaks it)
+                        if q["smooth"] and not event.alt:  # the curve stays smooth through the point
                             co = q["co"]
                             q[other] = (2 * co[0] - xy[0], 2 * co[1] - xy[1])
+                        else:
+                            q["smooth"] = False
                     self.pts[i] = q
             else:
                 self.hover = self._pick(context, event)
@@ -5808,10 +6705,10 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
                 for i in range(len(ring)):
                     loop += [ring[i], ring[(i + 1) % len(ring)]]
                 for q in outline:
-                    if q["smooth"]:
-                        hl += [self._to_world(q["h_in"]), self._to_world(q["co"]),
-                               self._to_world(q["co"]), self._to_world(q["h_out"])]
-                        hp += [self._to_world(q["h_in"]), self._to_world(q["h_out"])]
+                    for h in (q["h_in"], q["h_out"]):
+                        if not _same(h, q["co"]):
+                            hl += [self._to_world(h), self._to_world(q["co"])]
+                            hp.append(self._to_world(h))
                     cos.append(self._to_world(q["co"]))
             _draw_lines(loop, COL_LINE, 2.5)
             _draw_lines(hl, COL_HANDLE, 1.5)
@@ -5889,6 +6786,66 @@ class VIEW3D_OT_shape_draw_edit(bpy.types.Operator):
 # Toolbar tool and menu
 # ---------------------------------------------------------------------------
 
+def tool_settings(context, layout, tool):
+    """The tool's settings, in the header (Object Mode or Edit Mode)."""
+    editing = context.mode == 'EDIT_MESH'
+    s = context.scene.shape_draw
+    layout.prop(s, "mode", text="")
+    if s.mode == 'TEXT':
+        layout.prop(s, "text", text="")
+        layout.template_ID(s, "font", open="font.open")
+    _n, _i, _f, count, amount, _t = SHAPES[s.mode]
+    if count or amount:
+        row = layout.row(align=True)
+        if count:
+            row.prop(s, count)
+        if amount:
+            row.prop(s, amount)
+    row = layout.row(align=True)
+    row.prop(s, "use_snap", text="", icon='SNAP_ON' if s.use_snap else 'SNAP_OFF')
+    sub = row.row(align=True)
+    sub.active = s.use_snap
+    sub.prop(s, "snap_step", text="Step")
+    layout.prop(s, "snap_geometry", text="", icon='SNAP_VERTEX')
+    layout.prop(s, "axis_lock")
+    layout.prop(s, "mirror", text="", icon='MOD_MIRROR')
+    layout.prop(s, "draw_on")
+    props = tool.operator_properties("view3d.shape_draw")
+    if editing:
+        layout.prop(props, "edit_attach", text="Mesh")
+    else:
+        layout.prop(props, "attach", text="Attach")
+    row = layout.row()
+    row.active = s.draw_on == 'SURFACE'  # nothing to match or wrap round anywhere else
+    row.prop(props, "use_surface_material", text="", icon='MATERIAL')
+    row = layout.row(align=True)
+    row.active = s.draw_on == 'SURFACE'
+    row.prop(props, "wrap", text="", icon='MOD_SHRINKWRAP')
+    sub = row.row(align=True)
+    sub.active = props.wrap
+    sub.prop(props, "wrap_method", text="")
+    layout.prop(props, "fillet")
+    row = layout.row(align=True)
+    row.prop(props, "use_wall", text="", icon='MOD_SOLIDIFY')
+    sub = row.row(align=True)
+    sub.active = props.use_wall
+    sub.prop(props, "wall")
+    sub.prop(props, "floor")
+    if not editing:
+        layout.prop(props, "output", text="")
+    layout.prop(props, "bevel")
+    if not editing:
+        row = layout.row()
+        row.enabled = outline_owner(context.active_object) is not None
+        row.operator(VIEW3D_OT_shape_draw_edit.bl_idname, text="Edit Outline (E)", icon='CURVE_BEZCURVE')
+
+
+def tool_icon():
+    """The toolbar icon's path without its .dat, as Blender wants it (Blender's own pen if it's missing)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tool_icon")
+    return path if os.path.isfile(path + ".dat") else "ops.curve.pen"
+
+
 class ShapeDrawTool(bpy.types.WorkSpaceTool):
     bl_space_type = 'VIEW_3D'
     bl_context_mode = 'OBJECT'
@@ -5896,7 +6853,7 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
     bl_label = "Draw Shape"
     bl_description = ("Click out an outline (drag for curves), or drag a rectangle or circle, "
                       "then pull it up into a solid")
-    bl_icon = "ops.curve.pen"
+    bl_icon = tool_icon()
     bl_widget = None
     bl_keymap = (
         # "any": a first click with Ctrl (free placement) or Shift (square) held must still start
@@ -5913,51 +6870,33 @@ class ShapeDrawTool(bpy.types.WorkSpaceTool):
     )
 
     def draw_settings(context, layout, tool):
-        s = context.scene.shape_draw
-        layout.prop(s, "mode", text="")
-        if s.mode == 'TEXT':
-            layout.prop(s, "text", text="")
-            layout.template_ID(s, "font", open="font.open")
-        _n, _i, _f, count, amount, _t = SHAPES[s.mode]
-        if count or amount:
-            row = layout.row(align=True)
-            if count:
-                row.prop(s, count)
-            if amount:
-                row.prop(s, amount)
-        row = layout.row(align=True)
-        row.prop(s, "use_snap", text="", icon='SNAP_ON' if s.use_snap else 'SNAP_OFF')
-        sub = row.row(align=True)
-        sub.active = s.use_snap
-        sub.prop(s, "snap_step", text="Step")
-        layout.prop(s, "snap_geometry", text="", icon='SNAP_VERTEX')
-        layout.prop(s, "axis_lock")
-        layout.prop(s, "mirror", text="", icon='MOD_MIRROR')
-        layout.prop(s, "on_surface")
-        props = tool.operator_properties("view3d.shape_draw")
-        layout.prop(props, "attach", text="Attach")
-        layout.prop(props, "use_surface_material", text="", icon='MATERIAL')
-        row = layout.row(align=True)
-        row.prop(props, "wrap", text="", icon='MOD_SHRINKWRAP')
-        sub = row.row(align=True)
-        sub.active = props.wrap
-        sub.prop(props, "wrap_method", text="")
-        layout.prop(props, "fillet")
-        row = layout.row(align=True)
-        row.prop(props, "use_wall", text="", icon='MOD_SOLIDIFY')
-        sub = row.row(align=True)
-        sub.active = props.use_wall
-        sub.prop(props, "wall")
-        sub.prop(props, "floor")
-        layout.prop(props, "output", text="")
-        layout.prop(props, "bevel")
-        row = layout.row()
-        row.enabled = outline_owner(context.active_object) is not None
-        row.operator(VIEW3D_OT_shape_draw_edit.bl_idname, text="Edit Outline (E)", icon='CURVE_BEZCURVE')
+        tool_settings(context, layout, tool)
+
+
+class ShapeDrawEditTool(bpy.types.WorkSpaceTool):
+    """The same tool in Edit Mode. Only Q changes the shape before the first click here: E, R, P, C
+    and M are extrude, rotate, separate and so on, for the faces it leaves selected."""
+    bl_space_type = 'VIEW_3D'
+    bl_context_mode = 'EDIT_MESH'
+    bl_idname = "shape_draw.edit_tool"
+    bl_label = "Draw Shape"
+    bl_description = ("Draw a shape on the mesh, then pull it out to join it on or push it in to cut")
+    bl_icon = ShapeDrawTool.bl_icon
+    bl_widget = None
+    bl_keymap = tuple(k for k in ShapeDrawTool.bl_keymap if k[1]["type"] in {'LEFTMOUSE', 'Q', 'MOUSEMOVE'})
+
+    def draw_settings(context, layout, tool):
+        tool_settings(context, layout, tool)
 
 
 def menu_add(self, context):
     self.layout.operator(VIEW3D_OT_shape_draw.bl_idname, text="Draw Shape", icon='CURVE_BEZCURVE')
+
+
+def menu_add_edit(self, context):
+    if context.mode == 'EDIT_MESH':  # (Object Mode's Add > Mesh is the same menu, and it's one level up there)
+        self.layout.separator()
+        menu_add(self, context)
 
 
 def menu_edit(self, context):
@@ -5976,31 +6915,44 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.Scene.shape_draw = PointerProperty(type=ShapeDrawSettings)
     bpy.types.VIEW3D_MT_add.append(menu_add)
+    bpy.types.VIEW3D_MT_mesh_add.append(menu_add_edit)
     bpy.types.VIEW3D_MT_object.append(menu_edit)
     bpy.types.VIEW3D_MT_object_context_menu.append(menu_edit)
     bpy.utils.register_tool(ShapeDrawTool, after={"builtin.measure"}, separator=True)
+    bpy.utils.register_tool(ShapeDrawEditTool, after={"builtin.measure"}, separator=True)
     _IDLE_HANDLE[0] = bpy.types.SpaceView3D.draw_handler_add(_draw_idle, (), 'WINDOW', 'POST_VIEW')
     if _on_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load)
+    if _on_change not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_change)
 
 
 def _on_load(*_args):
     clear_caches()
+    for scene in bpy.data.scenes:
+        s = scene.shape_draw
+        if not s.on_surface:
+            s.on_surface, s.draw_on = True, 'GROUND'
 
 
 _on_load._bpy_persistent = True  # what bpy.app.handlers.persistent does: survive loading files
+_on_change._bpy_persistent = True
 
 
 def unregister():
     if _on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load)
+    if _on_change in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_change)
     clear_caches()
     if _IDLE_HANDLE[0] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_IDLE_HANDLE[0], 'WINDOW')
         _IDLE_HANDLE[0] = None
     _IDLE.clear()
     _RUNNING[0] = False
+    bpy.utils.unregister_tool(ShapeDrawEditTool)
     bpy.utils.unregister_tool(ShapeDrawTool)
+    bpy.types.VIEW3D_MT_mesh_add.remove(menu_add_edit)
     bpy.types.VIEW3D_MT_add.remove(menu_add)
     bpy.types.VIEW3D_MT_object.remove(menu_edit)
     bpy.types.VIEW3D_MT_object_context_menu.remove(menu_edit)

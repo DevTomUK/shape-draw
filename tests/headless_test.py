@@ -4,12 +4,12 @@ import math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bpy
 import bmesh
-from mathutils import Vector
+from mathutils import Matrix, Vector
 import shape_draw as sd
 sd.register()
 print("REGISTER_OK")
 
-def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=(), surface_material='', text=None, wall=0.0, floor=0.0, repeat=None):
+def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=False, attach='OFF', target='', origin=(0, 0, 0), taper=1.0, symmetric=False, wrap=True, fillet=0.0, method='WALK', rings=(), surface_material='', text=None, wall=0.0, floor=0.0, repeat=None, edit='AUTO', anchor=None, plane=None):
     op_cls = sd.VIEW3D_OT_shape_draw
     win = bpy.context.window_manager.windows[0] if bpy.context.window_manager.windows else None
     # Call execute() through a fake self: background mode has no 3D view to invoke in.
@@ -20,13 +20,19 @@ def run(points, height, output='MESH', bevel=0.0, normal=(0, 0, 1), free_only=Fa
     for p in f.points:
         p.co, p.h_in, p.h_out = p.co, p.h_in, p.h_out
     f.rings = [type("R", (), {"points": [type("P", (), p) for p in ring]}) for ring in rings]
-    f.plane_origin, f.plane_normal, f.plane_xaxis = origin, normal, (1, 0, 0)
+    f.plane_origin, f.plane_normal = origin, normal
+    f.plane_xaxis = (0, 1, 0) if abs(normal[0]) > 0.99 else (1, 0, 0)  # never along the normal
+    f.free_plane = plane is not None  # Draw On set to a plane of its own: (origin, normal, x axis)
+    if plane is not None:
+        f.plane_origin, f.plane_normal, f.plane_xaxis = plane
     f.height, f.output, f.bevel, f.bevel_segments, f.resolution = height, output, bevel, 2, 12
     f.bevel_free_only = free_only
-    f.attach, f.target = attach, target
+    f.attach, f.target, f.edit_attach = attach, target, edit
+    f._into_mesh = lambda *a: op_cls._into_mesh(f, *a)
     f.taper, f.symmetric = taper, symmetric
     f.wrap, f.wrap_detail, f.fillet, f.fillet_segments = wrap, 32, fillet, 4
     f.wrap_method = method
+    f.has_wrap_anchor, f.wrap_anchor = anchor is not None, anchor or (0, 0)  # the first click
     f.use_wall, f.wall, f.floor = wall > 0, wall, floor
     rp = dict(mode='OFF', count=1, offset=(0, 0), rows=1, row_spacing=0.0, stagger=False, centre=(0, 0),
               angle=math.tau, start=0, end=0)
@@ -101,7 +107,7 @@ def volume(ob):
 def fresh_cube():
     for o in list(bpy.data.objects):
         bpy.data.objects.remove(o, do_unlink=True)
-    bpy.ops.mesh.primitive_cube_add(size=2)  # top face at z=1
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, 0))  # top face at z=1
     return bpy.context.active_object
 
 inner = [c((-0.5, -0.5)), c((0.5, -0.5)), c((0.5, 0.5)), c((-0.5, 0.5))]
@@ -251,6 +257,92 @@ assert v[1] and v[0] > 2 * 2.0  # taller, and the bulge adds area
 assert f._delete(i) and len(f.pts) == 4
 f.pts = f.pts[:2]
 assert not f._delete(0)                  # can't go below a closable outline
+
+# in Edit Outline, a handle moved on its own (Alt) makes a corner of it, and stays on its own
+def edit_handle(q, kind, xy, alt):
+    f.pts = [dict(q), *f.pts[1:]]
+    f.drag, f.stage, f._mouse_xy = (kind, 0, None, dict(q)), 'EDIT', lambda c, e, snap=True: xy
+    area = type("A", (), {"tag_redraw": lambda s: None})()
+    f._modal(type("C", (), {"area": area})(),
+             type("E", (), {"type": 'MOUSEMOVE', "value": 'NOTHING', "alt": alt, "ctrl": False, "shift": False})())
+    return f.pts[0]
+
+
+f.outlines = [[dict(q) for q in sd.circle_points((0, 0), 1)]]
+q = f.pts[0]
+moved = edit_handle(q, 'OUT', (1.5, 1), False)
+assert moved["smooth"] and moved["h_in"] == (0.5, -1)
+moved = edit_handle(q, 'OUT', (1.5, 1), True)
+assert not moved["smooth"] and moved["h_in"] == q["h_in"] and moved["h_out"] == (1.5, 1)
+moved = edit_handle(moved, 'IN', (0.7, -0.7), False)
+assert not moved["smooth"] and moved["h_in"] == (0.7, -0.7) and moved["h_out"] == (1.5, 1)
+
+# drawing: clicks, drags and Alt, without a view to point at
+D = sd.VIEW3D_OT_shape_draw
+FD = type("FD", (), {k: v for k, v in D.__dict__.items() if callable(v) or isinstance(v, (property, staticmethod))})
+
+
+def pen(*steps):
+    """Plays (what, xy, alt) steps in outline mode, 100 px to a unit. Returns the operator."""
+    g = FD()
+    g.pts, g.rings_done, g.stage, g.mode, g.plane, g.lmb_down = [], [], 'DRAW', 'OUTLINE', (0, 0, 0), False
+    g.mirror_at, g.wrapper, g.smap, g.closing, g.len_typed, g.hover, g.ended = None, None, None, False, "", None, False
+    at = lambda e: (e.mouse_region_x / 100, e.mouse_region_y / 100)
+    g._hover_point = lambda c, e: (at(e), g.plane)
+    g._mouse_local = lambda c, m, e: at(e)
+    g._half = lambda c, p: None
+    g._near_first = lambda c, m: len(g.pts) > 2 and sd._same(g.pts[0]["co"], (m[0] / 100, m[1] / 100))
+    g._start_extrude = lambda c, e, mirror=True: setattr(g, "ended", True)
+    g._settings = lambda c: type("S", (), {"mode": 'OUTLINE', "mirror": 'OFF'})()
+    ctx = type("C", (), {"area": type("A", (), {"tag_redraw": lambda s: None})()})()
+
+    def send(t, v, xy, alt):
+        g._modal(ctx, type("E", (), {"type": t, "value": v, "alt": alt, "ctrl": False, "shift": False,
+                                     "mouse_region_x": xy[0] * 100, "mouse_region_y": xy[1] * 100})())
+    for what, xy, alt in steps:
+        if what in {'CLICK', 'DOWN'}:
+            send('MOUSEMOVE', 'NOTHING', xy, alt)
+            send('LEFTMOUSE', 'PRESS', xy, alt)
+        elif what == 'MOVE':
+            send('MOUSEMOVE', 'NOTHING', xy, alt)
+        if what in {'CLICK', 'UP'}:
+            send('LEFTMOUSE', 'RELEASE', xy, alt)
+        elif what not in {'DOWN', 'MOVE'}:  # a key: alt says if it's going down
+            send(what, 'PRESS' if alt else 'RELEASE', xy, not alt)  # (the wrong way round, to be sure it's not used)
+    return g
+
+
+handles = lambda q: (q["h_in"], q["h_out"], q["smooth"])
+start = (('CLICK', (0, 0), False), ('DOWN', (2, 0), False), ('MOVE', (3, 0), False))
+# as asked for: click, drag a curve, hold Alt and click: straight on from there
+g = pen(*start, ('UP', (3, 0), False), ('CLICK', (2, 3), True))
+assert len(g.pts) == 3 and handles(g.pts[1]) == ((1, 0), (2, 0), False), g.pts
+g._undo_point()
+assert handles(g.pts[-1]) == ((1, 0), (3, 0), True)  # and Backspace puts the curve back
+# held while still dragging, and let go again
+g = pen(*start, ('LEFT_ALT', (3, 0), True))
+assert handles(g.pts[1]) == ((1, 0), (2, 0), False)
+g = pen(*start, ('LEFT_ALT', (3, 0), True), ('LEFT_ALT', (3, 0), False), ('UP', (3, 0), False), ('CLICK', (2, 3), False))
+assert handles(g.pts[1]) == ((1, 0), (3, 0), True)
+# the preview shows it before the click
+g = pen(*start, ('UP', (3, 0), False), ('MOVE', (2, 3), True))
+assert g.sharp and handles(g._preview_points()[1]) == ((1, 0), (2, 0), False) and g.pts[1]["smooth"]
+g = pen(*start, ('UP', (3, 0), False), ('MOVE', (2, 3), True), ('LEFT_ALT', (2, 3), False))
+assert not g.sharp and g._preview_points()[1]["smooth"]
+# dragging the last point again with Alt: its next edge gets a curve of its own
+g = pen(*start, ('UP', (3, 0), False), ('DOWN', (2, 0), True), ('MOVE', (2, 1), True), ('UP', (2, 1), True))
+assert len(g.pts) == 2 and handles(g.pts[1]) == ((1, 0), (2, 1), False), g.pts
+# closing with it held, on the first point or with Enter
+for last in (('CLICK', (0, 0), True), ('RET', (0, 0), True)):
+    g = pen(('CLICK', (0, 0), False), ('CLICK', (2, 0), False), ('DOWN', (2, 2), False), ('MOVE', (1, 2), False),
+            ('UP', (1, 2), False), last)
+    assert g.ended and len(g.pts) == 3 and handles(g.pts[2])[1] == ((2, 2) if last[0] == 'CLICK' else (1, 2)), g.pts
+# and it builds: a corner on that edge, not a smooth wall
+res, bent = run([{k: q[k] for k in ("co", "h_in", "h_out", "smooth")} for q in pen(
+    ('CLICK', (0, 0), False), ('CLICK', (2, 0), False), ('DOWN', (2, 2), False), ('MOVE', (1, 2), False),
+    ('UP', (1, 2), False), ('CLICK', (0, 2), True)).pts], 0.5)
+assert volume(bent)[1] and abs(volume(bent)[0] - 2) < 0.6 and [q["smooth"] for q in sd.load_outline(bent)["points"]] == [False] * 4
+bpy.data.objects.remove(bent)
 
 # a cut's outline is reachable from the object it cuts, and stays a cut
 cube = fresh_cube()
@@ -1050,5 +1142,620 @@ rp = sd.repeat_settings(dict(mode='ROW', count=2, offset=(1, 0), **{"from": 1, "
 assert sd.repeat_after_delete(rp, 0)[("from")] == 0 and sd.repeat_after_delete(rp, 0)["to"] == 2
 assert sd.repeat_after_delete(rp, 2)["from"] == 1 and sd.repeat_after_delete(rp, 2)["to"] == 2
 assert sd.repeat_after_delete(rp, 3) == rp
+
+# -- Edit Mode: straight into the mesh being edited, without leaving it --------------------------
+sd.register()
+corner = lambda xy: {"co": xy, "h_in": xy, "h_out": xy, "smooth": False}
+middle = [corner(xy) for xy in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5))]
+def mesh_stats(ob):
+    """(volume, closed, turned the same way, pieces) of the mesh being edited, modifiers aside."""
+    bm = bmesh.from_edit_mesh(ob.data)
+    closed = all(len(e.link_faces) == 2 for e in bm.edges)
+    same = all(e.is_contiguous for e in bm.edges if len(e.link_faces) == 2)
+    seen, n = set(), 0
+    for v in bm.verts:
+        if v in seen:
+            continue
+        n, todo = n + 1, [v]
+        seen.add(v)
+        while todo:
+            for e in todo.pop().link_edges:
+                for w in e.verts:
+                    if w not in seen:
+                        seen.add(w)
+                        todo.append(w)
+    return round(bm.calc_volume(signed=True), 3), closed, same, n
+def edit_cube(**kw):
+    if bpy.context.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    ob = fresh_cube()
+    for k, v in kw.items():
+        setattr(ob, k, v)
+    bpy.context.view_layer.update()
+    bpy.ops.object.mode_set(mode='EDIT')
+    return ob
+def picked(ob):
+    return sum(f.select for f in bmesh.from_edit_mesh(ob.data).faces)
+def edit(ob, points, height, **kw):
+    """Draw in Edit Mode, and nothing but ob's mesh may be left changed."""
+    before = {o.name for o in bpy.data.objects}, len(bpy.data.meshes)
+    kw.setdefault("anchor", points[0]["co"])
+    res, _ = run(points, height, target=kw.pop("target", ob.name), **kw)
+    assert ({o.name for o in bpy.data.objects}, len(bpy.data.meshes)) == before, "something left behind"
+    assert bpy.context.mode == 'EDIT_MESH' and bpy.context.view_layer.objects.active is ob
+    return res
+
+# Edit Outline opens a shape as it was drawn, but not once its mesh has been changed by hand
+
+
+class Opened(Exception):
+    pass
+
+
+class NoView:
+    active_object = None
+
+    @property
+    def view_layer(self):  # the first thing it wants once it has taken the shape on
+        raise Opened
+
+
+def opens(ob):
+    said = []
+    op = type("FakeEdit", (), {"_shape_under_mouse": lambda self, c, e: ob, "report": lambda self, t, m: said.append(m)})()
+    try:
+        assert sd.VIEW3D_OT_shape_draw_edit.invoke(op, NoView(), None) == {'CANCELLED'}
+        assert said and "has been changed" in said[0], said
+        return False
+    except Opened:
+        return True
+
+
+run(middle, 0.5, origin=(0, 0, 5))
+drawn = bpy.context.view_layer.objects.active
+assert opens(drawn)
+run([corner(xy) for xy in ((0, 0), (0.2, 0), (0.1, 0.2))], 0.2, target=drawn.name, attach='JOIN', origin=(0, 0, 5.5))
+assert not opens(drawn)
+del drawn[sd.OUTLINE_KEY]["verts"]  # drawn before 0.6: there's no telling
+assert opens(drawn)
+bpy.data.objects.remove(drawn)
+# the toolbar icon is there, and Blender can read it
+assert sd.ShapeDrawTool.bl_icon == sd.ShapeDrawEditTool.bl_icon and sd.ShapeDrawTool.bl_icon.endswith("tool_icon")
+assert bpy.app.icons.new_triangles_from_file(sd.ShapeDrawTool.bl_icon + ".dat") > 0
+
+# curve output: on a curved surface the shape follows it, as a mesh; on a flat face it's a curve still
+bpy.ops.object.mode_set(mode='OBJECT') if bpy.context.mode != 'OBJECT' else None
+bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=1, location=(20, 0, 0))
+ball = bpy.context.active_object
+bpy.context.view_layer.update()
+seat = dict(target=ball.name, origin=(20, 0, 1), anchor=(0, 0))
+made = {}
+for out in ('CURVE', 'MESH'):
+    _res, made[out] = run(sd.circle_points((0, 0), 0.4), 0.2, output=out, attach='PARENT', **seat)
+assert made['CURVE'].type == 'MESH' and len(made['CURVE'].data.vertices) == len(made['MESH'].data.vertices)
+assert all((a.co - b.co).length < 1e-6 for a, b in zip(made['CURVE'].data.vertices, made['MESH'].data.vertices, strict=True))
+assert sd.load_outline(made['CURVE'])["output"] == 'MESH' and sd.load_outline(made['CURVE'])["wrap_target"] == ball.name
+low = min((made['CURVE'].matrix_world @ v.co - ball.location).length for v in made['CURVE'].data.vertices)
+assert low > 0.9, low  # its base is on the ball
+assert run(sd.circle_points((0, 0), 0.4), 0.2, output='CURVE', attach='PARENT', wrap=False, **seat)[1].type == 'CURVE'
+bpy.ops.mesh.primitive_cube_add(size=2, location=(20, 0, 5))
+flat = bpy.context.active_object
+bpy.context.view_layer.update()
+assert run(middle, 0.2, output='CURVE', attach='PARENT', target=flat.name, origin=(20, 0, 6), anchor=(0, 0))[1].type == 'CURVE'
+for o in [*made.values(), ball, flat]:
+    bpy.data.objects.remove(o, do_unlink=True)
+
+# a drawing plane a rounding error off the face still joins on, as one piece
+for off in (-1e-6, 0, 1e-6, 3e-6):
+    cube = edit_cube()
+    edit(cube, middle, 0.5, origin=(0, 0, 1 + off))
+    assert mesh_stats(cube)[-1] == 1 and picked(cube) == 5, (off, mesh_stats(cube), picked(cube))
+cube = edit_cube()
+assert edit(cube, middle, -0.5, origin=(0, 0, 1)) == {'FINISHED'}
+print("EDIT_CUT", mesh_stats(cube), picked(cube))
+assert mesh_stats(cube) == (7.5, True, True, 1) and picked(cube) == 5
+assert edit(cube, [corner((0.6, 0.6)), corner((0.9, 0.6)), corner((0.9, 0.9)), corner((0.6, 0.9))], 0.5, origin=(0, 0, 1)) == {'FINISHED'}
+print("EDIT_JOIN", mesh_stats(cube), picked(cube))
+assert mesh_stats(cube) == (7.545, True, True, 1) and picked(cube) == 5
+bpy.ops.object.mode_set(mode='OBJECT')
+assert volume(cube) == (7.545, True) and sd.load_outline(cube) is None
+# the setting wins over the way it's pulled, and off the mesh it's a part of its own
+cube = edit_cube()
+edit(cube, middle, 0.5, origin=(0, 0, 1), edit='CUT')
+assert mesh_stats(cube) == (7.5, True, True, 1)
+cube = edit_cube()
+edit(cube, middle, 0.5, origin=(0, 0, 1), edit='ADD')
+print("EDIT_ADD", mesh_stats(cube))
+assert mesh_stats(cube)[3] == 2 and picked(cube) == 6
+cube = edit_cube()
+edit(cube, [corner((x + 4, y)) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))], 1.0, target="")
+assert mesh_stats(cube) == (9.0, True, True, 2)
+edit(cube, middle, 3.0, target="", edit='CUT', origin=(0, 0, -1.5))  # from off the mesh, right through it
+print("EDIT_CUT_THROUGH", mesh_stats(cube))
+assert mesh_stats(cube) == (7.0, True, True, 2)
+# many cuts and joins one after another stay clean (Blender's own Edit Mode boolean loses the mesh here)
+cube = edit_cube()
+for i in range(9):
+    a = i * 0.8
+    pts = sd.circle_points((0.7 * math.cos(a), 0.7 * math.sin(a)), 0.22) if i % 2 else \
+        sd.rect_points((0.7 * math.cos(a) - .2, 0.7 * math.sin(a) - .2), (0.7 * math.cos(a) + .2, 0.7 * math.sin(a) + .2))
+    edit(cube, pts, -0.5 if i % 3 else 0.4, origin=(0, 0, 1))
+print("EDIT_MANY", mesh_stats(cube))
+assert mesh_stats(cube)[1:] == (True, True, 1) and 7.0 < mesh_stats(cube)[0] < 8.2
+# moved, turned, stretched and mirrored objects
+for scale in ((1, 1, 1), (2, 1, 0.5), (-1, 1, 1)):
+    cube = edit_cube(scale=scale, location=(3, -2, 1), rotation_euler=(0, 0, 0.6))
+    det = abs(scale[0] * scale[1] * scale[2])
+    top = 1 + scale[2]
+    small = [corner((3 + x * 0.4, -2 + y * 0.4)) for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    edit(cube, small, -0.2, origin=(0, 0, top))
+    got = mesh_stats(cube)
+    print("EDIT_SCALED", scale, got, round(8 - 0.64 * 0.2 / det, 3))
+    assert got[1:] == (True, True, 1) and abs(got[0] - (8 - 0.64 * 0.2 / det)) < 2e-3
+# everything else on the mesh is left alone: other parts, hidden faces, UVs, groups, seams, loose edges
+bpy.ops.object.mode_set(mode='OBJECT')
+cube = fresh_cube()
+me = cube.data
+for name in ("Red", "Blue"):
+    me.materials.append(bpy.data.materials.get(name) or bpy.data.materials.new(name))
+me.uv_layers.new(name="Second")
+me.uv_layers.active_index = 1
+cube.vertex_groups.new(name="Keep").add([0, 1], 0.5, 'REPLACE')
+bpy.ops.object.mode_set(mode='EDIT')
+bm = bmesh.from_edit_mesh(me)
+far = bmesh.ops.create_cube(bm, size=1, matrix=Matrix.Translation((6, 0, 0)))["verts"]
+wire = [bm.verts.new((x, 0, 3)) for x in (0, 1)]
+bm.edges.new(wire)
+bm.faces.ensure_lookup_table()
+for f in bm.faces:
+    f.material_index = 1 if f.normal.z > 0.9 else 0
+    if f.normal.x < -0.9:
+        f.hide_set(True)
+for e in bm.edges:
+    e.seam = all(v.co.z < -0.9 for v in e.verts)
+hidden, seams, uvs = sum(f.hide for f in bm.faces), sum(e.seam for e in bm.edges), sorted(bm.loops.layers.uv.keys())
+bmesh.update_edit_mesh(me)
+assert hidden == 2 and seams == 4
+edit(cube, middle, -0.5, origin=(0, 0, 1), surface_material="Blue")
+bm = bmesh.from_edit_mesh(me)
+groups = bm.verts.layers.deform.active
+print("EDIT_REST", mesh_stats(cube), sum(f.hide for f in bm.faces), sum(e.seam for e in bm.edges),
+      bm.loops.layers.uv.keys(), bm.loops.layers.uv.active.name, [f.material_index for f in bm.faces if f.select])
+assert mesh_stats(cube)[0] == 8.5 and mesh_stats(cube)[3] == 3  # both cubes, and the loose edge
+assert sum(f.hide for f in bm.faces) == hidden
+assert sum(e.seam for e in bm.edges if all(v.co.z < -0.9 for v in e.verts)) == seams
+uv = bm.loops.layers.uv["Second"]  # the shape's UVs, on the map in use
+assert all(len({tuple(round(c, 4) for c in lp[uv].uv) for lp in f.loops}) == 4 for f in bm.faces if f.select)
+assert sorted(bm.loops.layers.uv.keys()) == uvs and bm.loops.layers.uv.active.name == "Second"
+assert all(f.material_index == 1 for f in bm.faces if f.select) and picked(cube) == 5
+assert sum(1 for e in bm.edges if not e.link_faces) == 1
+kept = [v for v in bm.verts if v[groups] and abs(v.co.x + 1) + abs(v.co.y + 1) < 1e-5]
+assert len(kept) == 2 and all(v[groups][0] == 0.5 for v in kept) and [g.name for g in cube.vertex_groups] == ["Keep"]
+assert not [k for k in bm.faces.layers.int.keys() + getattr(bm.faces.layers, "bool", bm.faces.layers.int).keys() if "shape_draw" in k]
+bpy.ops.object.mode_set(mode='OBJECT')
+assert len(me.materials) == 2 and me.uv_layers.active.name == "Second"
+# no seams (red lines) on a mesh without any, and no UV map or bevel weights it didn't have
+cube = edit_cube()
+bm = bmesh.from_edit_mesh(cube.data)
+bm.loops.layers.uv.remove(bm.loops.layers.uv[0])
+bmesh.update_edit_mesh(cube.data)
+edit(cube, middle, -0.5, origin=(0, 0, 1), bevel=0.02, free_only=True)
+bm = bmesh.from_edit_mesh(cube.data)
+print("EDIT_CLEAN", mesh_stats(cube), bm.loops.layers.uv.keys(), bm.edges.layers.float.keys(), sum(e.seam for e in bm.edges))
+assert mesh_stats(cube)[1:] == (True, True, 1)
+assert not bm.loops.layers.uv.keys() and not bm.edges.layers.float.keys() and not any(e.seam for e in bm.edges)
+# a cut that misses says so and changes nothing
+cube = edit_cube()
+edit(cube, [corner((x + 4, y)) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))], 1.0, target="", edit='CUT')
+assert mesh_stats(cube) == (8.0, True, True, 1)
+# shape keys can't be merged: joined on as a part (in place in every key), never cut
+bpy.ops.object.mode_set(mode='OBJECT')
+cube = fresh_cube()
+cube.shape_key_add(name="Basis")
+cube.shape_key_add(name="Tall").data[0].co.z -= 1
+bpy.ops.object.mode_set(mode='EDIT')
+assert edit(cube, middle, -0.5, origin=(0, 0, 1)) == {'CANCELLED'} and mesh_stats(cube)[0] == 8.0
+edit(cube, middle, 0.5, origin=(0, 0, 1))
+assert mesh_stats(cube)[3] == 2
+bpy.ops.object.mode_set(mode='OBJECT')
+key = cube.data.shape_keys.key_blocks["Tall"].data
+print("EDIT_KEYS", len(key), [tuple(round(v, 2) for v in key[i].co) for i in range(8, 10)])
+assert len(key) == 16 and all(k.co.z > 0.9 for k in key[8:])
+# open meshes: a hole in a plane, and a block standing on it
+for h, sel in ((-0.5, 0), (0.5, 5)):
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o, do_unlink=True)
+    bpy.ops.mesh.primitive_plane_add(size=2)
+    flat = bpy.context.active_object
+    bpy.ops.object.mode_set(mode='EDIT')
+    edit(flat, middle, h, origin=(0, 0, 0))
+    area = sum(f.calc_area() for f in bmesh.from_edit_mesh(flat.data).faces)
+    print("EDIT_PLANE", h, len(bmesh.from_edit_mesh(flat.data).faces), picked(flat), round(area, 3))
+    assert picked(flat) == sel and abs(area - (3.0 if h < 0 else 6.0)) < 0.01
+    bpy.ops.object.mode_set(mode='OBJECT')
+# two meshes open at once: only the one drawn on changes
+one = fresh_cube()
+bpy.ops.mesh.primitive_cube_add(size=2, location=(5, 0, 0))
+two = bpy.context.active_object
+one.select_set(True)
+bpy.ops.object.mode_set(mode='EDIT')
+edit(two, middle, -0.5, origin=(0, 0, 1), target=one.name)
+print("EDIT_TWO", mesh_stats(one), mesh_stats(two))
+assert mesh_stats(one)[0] == 7.5 and mesh_stats(two)[0] == 8.0
+# with modifiers on, the mesh itself is what's under the mouse
+cube = edit_cube()
+dg = bpy.context.evaluated_depsgraph_get
+hit = sd.cast(bpy.context, dg(), Vector((0.2, 0.1, 10)), Vector((0, 0, -1)))
+assert hit[0] and abs(hit[1].z - 1) < 1e-5 and hit[4].original is cube
+# another object in the way is hit too, unless it's in exactly the same place
+for z, name in ((0, cube.name), (3, "Lid")):
+    lid = bpy.data.objects.new("Lid", cube.data.copy())
+    lid.location.z = z
+    bpy.context.collection.objects.link(lid)
+    bpy.context.view_layer.update()
+    hit = sd.cast(bpy.context, dg(), Vector((0.2, 0.1, 10)), Vector((0, 0, -1)))
+    assert hit[0] and abs(hit[1].z - 1 - z) < 1e-5 and hit[4].name == name, (z, hit)
+    assert not sd.cast(bpy.context, dg(), Vector((3, 0, 10)), Vector((0, 0, -1)))[0]
+    bpy.data.objects.remove(lid)
+    bpy.context.view_layer.update()
+cube.modifiers.new("Smooth", 'SUBSURF').levels = 2
+hit = sd.cast(bpy.context, dg(), Vector((0.2, 0.1, 10)), Vector((0, 0, -1)))
+print("EDIT_CAGE", tuple(round(v, 3) for v in hit[1]), hit[3], hit[4].name)
+assert hit[0] and abs(hit[1].z - 1) < 1e-5 and hit[4] is cube
+bm = bmesh.from_edit_mesh(cube.data)
+bm.faces.ensure_lookup_table()
+assert bm.faces[hit[3]].normal.z > 0.9
+bm.faces[hit[3]].hide_set(True)
+bmesh.update_edit_mesh(cube.data)
+bpy.context.view_layer.update()
+hit = sd.cast(bpy.context, dg(), Vector((0.2, 0.1, 10)), Vector((0, 0, -1)))
+assert hit[0] and abs(hit[1].z + 1) < 1e-5  # a hidden face doesn't get in the way
+# wrapped onto a sphere being edited, moved since it went into Edit Mode; beveled, hollow, repeated
+bpy.ops.object.mode_set(mode='OBJECT')
+fresh_cube()
+bpy.data.objects.remove(bpy.context.active_object)
+bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=1)
+ball = bpy.context.active_object
+bpy.ops.object.mode_set(mode='EDIT')
+bm = bmesh.from_edit_mesh(ball.data)
+for v in bm.verts:
+    v.co.z += 1
+bmesh.update_edit_mesh(ball.data)
+before = mesh_stats(ball)[0]
+spot = sd.circle_points((0, 0), 0.4)
+edit(ball, spot, -0.2, origin=(0, 0, 2))
+cut = before - mesh_stats(ball)[0]
+print("EDIT_WRAP", mesh_stats(ball), round(cut, 4), round(shape_area(spot) * 0.2, 4))
+assert mesh_stats(ball)[1:] == (True, True, 1) and 0.07 < cut < 0.1
+cube = edit_cube()
+edit(cube, middle, 0.5, origin=(0, 0, 1), bevel=0.05, wall=0.1, floor=0.1)
+print("EDIT_HOLLOW", mesh_stats(cube))
+assert mesh_stats(cube)[1:] == (True, True, 1) and 8.2 < mesh_stats(cube)[0] < 8.32
+edit(cube, sd.circle_points((0.75, 0), 0.1), -0.3, origin=(0, 0, 1), repeat=dict(mode='ROUND', count=6, centre=(0, 0), end=1))
+print("EDIT_REPEAT", mesh_stats(cube))
+want = 8.238 - 6 * shape_area(sd.circle_points((0.75, 0), 0.1)) * 0.3
+assert mesh_stats(cube)[1:] == (True, True, 1) and abs(mesh_stats(cube)[0] - want) < 3e-3
+# holes wrapped up and over the block, folded through each other: whatever a solver makes of them,
+# the mesh isn't lost
+cube = edit_cube()
+edit(cube, middle, 0.5, origin=(0, 0, 1))
+edit(cube, sd.circle_points((0.75, 0), 0.1), -0.3, origin=(0, 0, 1), repeat=dict(mode='ROUND', count=6, centre=(0, 0), end=1), anchor=(0, 0))
+print("EDIT_FOLDED", mesh_stats(cube))
+assert 8.0 < mesh_stats(cube)[0] <= 8.5
+bpy.ops.object.mode_set(mode='OBJECT')
+# a cut wrapped over a corner, deeper than the bend: the cutter goes through itself there, and Exact
+# used to take the whole object away (or leave crumbs in the cut)
+two = bpy.data.meshes.new("two")
+bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=2)
+bm.to_mesh(two)
+assert not sd.folds(two)
+bmesh.ops.create_cube(bm, size=2, matrix=Matrix.Translation((0.7, 0.6, 0.5)))
+bm.to_mesh(two)
+one = sd.unfolded(bpy.context, two)
+print("FOLDS", sd.folds(two), sd.volume_and_gaps(two), sd.volume_and_gaps(one))
+assert sd.folds(two) and not sd.folds(one) and abs(sd.volume_and_gaps(one)[0] - (16 - 1.3 * 1.4 * 1.5)) < 1e-4
+cube = edit_cube()
+edit(cube, sd.circle_points((0, 0), 0.5), -0.6, origin=(0.8, 0.7, 1), anchor=(0, 0))
+print("CORNER_EDIT", mesh_stats(cube))
+assert mesh_stats(cube)[1:] == (True, True, 1) and 7.7 < mesh_stats(cube)[0] < 7.75
+cube = edit_cube()
+edit(cube, sd.circle_points((0, 0), 0.5), 0.3, origin=(0.8, 0.7, 1), anchor=(0, 0), bevel=0.05)
+print("CORNER_JOIN", mesh_stats(cube))
+assert mesh_stats(cube)[1:] == (True, True, 1) and 8.2 < mesh_stats(cube)[0] < 8.4
+bpy.ops.object.mode_set(mode='OBJECT')
+fresh_cube()
+cube = bpy.context.active_object
+run(sd.circle_points((0, 0), 0.5), -0.6, attach='CUT', target=cube.name, origin=(0.8, 0.7, 1), anchor=(0, 0))
+mod = cube.modifiers[0]
+print("CORNER_CUT", mod.solver, mod.use_self, volume(cube))
+assert mod.use_self and 7.7 < volume(cube)[0] < 7.75
+# Edit Outline keeps that up to date when the shape changes
+fake = type("F", (), {"ob": mod.object})()
+flat_cutter = bpy.data.meshes.new("flat cutter")
+bm = bmesh.new()
+bmesh.ops.create_cube(bm, size=0.5)
+bm.to_mesh(flat_cutter)
+folded_cutter, mod.object.data = mod.object.data, flat_cutter
+sd.VIEW3D_OT_shape_draw_edit._check_cut_solvers(fake, bpy.context)
+assert not mod.use_self
+mod.object.data = folded_cutter
+sd.VIEW3D_OT_shape_draw_edit._check_cut_solvers(fake, bpy.context)
+assert mod.use_self
+# nearly all the way round a rod and past its middle: no more goes than was there, and no lump is left
+bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=0.5, depth=4, rotation=(math.pi / 2, 0, 0))
+rod = bpy.context.active_object
+bpy.ops.object.transform_apply()
+bpy.ops.object.mode_set(mode='EDIT')
+whole = mesh_stats(rod)[0]
+edit(rod, sd.rect_points((-1.5, -0.5), (1.5, 0.5)), -0.6, origin=(0, 0, 0.5), anchor=(0, 0))
+print("ROD", round(whole, 4), mesh_stats(rod))
+assert mesh_stats(rod)[1:] == (True, True, 1) and 0.75 * whole < mesh_stats(rod)[0] < 0.755 * whole
+bpy.ops.object.mode_set(mode='OBJECT')
+# crumbs go, a piece that was really cut off stays, whatever its size
+bm = bmesh.new()
+sizes = [(4, 4, 4), (0.1, 0.1, 0.1), (0.1, 0.1, 0.1), (0.5, 0.5, 0.5), (0.5, 0.5, 1e-6)]
+for i, size in enumerate(sizes):
+    bmesh.ops.create_cube(bm, size=1, matrix=Matrix.Translation((5 * i, 0, 0)) @ Matrix.Diagonal((*size, 1)))
+bits = bpy.data.meshes.new("bits")
+bm.to_mesh(bits)
+cut_faces = [k // 6 in (2, 3) for k in range(30)]  # the second small cube and the bigger one are all cut faces
+for folded, left in ((False, [0, 1, 2, 3]), (True, [0, 1])):
+    me = bits.copy()
+    new = sd.drop_crumbs(me, cut_faces, 1.0, 5.0, folded)
+    there = sorted({round(p.center.x / 5) for p in me.polygons})
+    print("CRUMBS", folded, there, len(new), sum(new))
+    assert there == left and len(new) == len(me.polygons) == 6 * len(left) and sum(new) == (0 if folded else 12)
+# -- Draw On: a plane of its own, facing you or turned with the 3D cursor ------------------------
+from types import SimpleNamespace as Bag
+scene = bpy.context.scene
+scene.cursor.location, scene.cursor.rotation_euler = (0.1, -0.2, 0.3), (0.5, 0.3, 0.2)
+looking = (Matrix.Translation((5, -6, 4)) @ Matrix.Rotation(0.7, 4, 'Z') @ Matrix.Rotation(1.1, 4, 'X')).inverted()
+seen = Bag(scene=scene, region_data=Bag(view_matrix=looking))
+by_view, by_cursor, ground = (sd.set_plane(seen, k) for k in ('VIEW', 'CURSOR', 'GROUND'))
+assert [tuple(v) for v in ground] == [(0, 0, 0), (0, 0, 1), (1, 0, 0)]
+for (o, n, x), m in ((by_view, looking.inverted()), (by_cursor, scene.cursor.matrix)):
+    assert (o - scene.cursor.location).length < 1e-6 and (n - m.col[2].xyz).length < 1e-6 and (x - m.col[0].xyz).length < 1e-6
+assert sd.edit_result('AUTO', -1, False, None) == 'ADD' and sd.edit_result('AUTO', -1, False, None, True) == 'CUT'
+assert sd.edit_result('AUTO', 1, False, None, True) == sd.edit_result('AUTO', -1, True, None, True) == 'JOIN'
+flush = (Vector((0, 0, 1)), Vector((0, 0, 1)), Vector((1, 0, 0)))  # right on the cube's top
+def on_plane(plane, height, attach='CUT', **kw):
+    fresh_cube()
+    ob = bpy.context.active_object
+    for o in list(bpy.data.objects):
+        if o is not ob:
+            bpy.data.objects.remove(o)
+    assert sd.selected_object(bpy.context) is ob
+    _res, now = run(middle, height, attach=attach, target=ob.name, plane=plane, **kw)
+    assert now is (ob if attach in {'JOIN', 'CUT'} else now)
+    return ob
+bpy.ops.object.mode_set(mode='OBJECT') if bpy.context.mode != 'OBJECT' else None
+for what, plane, height, kw, want in (
+        ("cut away from you", by_view, -0.5, {}, 7.5), ("cut towards you", by_view, 0.5, {}, 7.5),
+        ("cut both ways", by_cursor, 0.25, dict(symmetric=True), 7.5),
+        ("cut right through", flush, -5, {}, 6.0), ("flush with a face", flush, -0.5, {}, 7.5),
+        ("a groove, whatever the floor", flush, -5, dict(wall=0.1, floor=0.3), 8 - 2 * 0.36),
+        ("join", ((0, 0, 0), (0, 0, 1), (1, 0, 0)), 3, dict(attach='JOIN'), 10.0),
+        ("join, flush with a face", flush, 0.5, dict(attach='JOIN'), 8.5)):
+    ob = on_plane(plane, height, **kw)
+    print("PLANE", what, volume(ob), [m.solver for m in ob.modifiers])
+    assert abs(volume(ob)[0] - want) < 2e-4 and volume(ob)[1]
+    if kw.get("attach") == 'JOIN':
+        assert not ob.modifiers and len(ob.data.polygons) < 14  # (14 is two separate boxes)
+# its outline can be edited, and the cut turned round (it isn't into a surface)
+ob = on_plane(by_view, -0.5)
+cutter = ob.modifiers[0].object
+d = sd.load_outline(cutter)
+assert d["free_cut"] and not d["cut"] and not d["sink"] and cutter.parent is ob and cutter.display_type == 'WIRE'
+fake = type("F", (), {"d": d, "ob": cutter})()
+sd.VIEW3D_OT_shape_draw_edit._set_height(fake, 0.4)
+assert d["height"] == 0.4 and sd.outline_extra(d)["free_cut"]
+sd.rebuild_from_outline(cutter, d)
+assert abs(volume(ob)[0] - 7.6) < 2e-4 and sd.outline_owner(ob) is cutter
+ob = on_plane(by_view, 0.5, attach='PARENT')
+assert ob.children and not ob.modifiers and volume(ob)[0] == 8.0
+# nothing selected: an object of its own
+bpy.ops.object.select_all(action='DESELECT')
+assert sd.selected_object(bpy.context) is None
+_res, alone = run(middle, 0.5, attach='CUT', plane=by_view)
+turned = alone.matrix_world.to_3x3()
+assert alone.parent is None and (turned.col[2] - by_view[1]).length < 1e-5 and (turned.col[0] - by_view[2]).length < 1e-5
+assert volume(alone) == (0.5, True) and not sd.load_outline(alone)["free_cut"]
+# Edit Mode: push to cut, pull to join, and a part of its own where it doesn't reach the mesh
+for what, plane, height, kw, want in (
+        ("cut", by_view, -0.5, {}, (7.5, True, True, 2)), ("flush cut", flush, -0.5, {}, (7.5, True, True, 1)),
+        ("flush join", flush, 0.5, {}, (8.5, True, True, 1)), ("join", ground, 3, {}, (10.0, True, True, 1)),
+        ("through, both ways", ground, 3, dict(edit='CUT', symmetric=True), (6.0, True, True, 1)),
+        ("out of reach", (Vector((0, 0, 5)), *flush[1:]), -0.5, {}, (8.5, True, True, 2)),
+        ("a cut out of reach", (Vector((0, 0, 5)), *flush[1:]), -0.5, dict(edit='CUT'), (8.0, True, True, 1))):
+    cube = edit_cube()
+    edit(cube, middle, height, target="", plane=plane, **kw)
+    print("PLANE_EDIT", what, mesh_stats(cube))
+    assert mesh_stats(cube) == want, want
+bpy.ops.object.mode_set(mode='OBJECT')
+# a file saved with Draw on Surfaces off (0.5 and before) opens drawing on the ground
+s = scene.shape_draw
+assert s.draw_on == 'SURFACE'
+s.on_surface = False
+sd._on_load()
+assert s.draw_on == 'GROUND' and s.on_surface
+s.draw_on = 'VIEW'
+sd._on_load()
+assert s.draw_on == 'VIEW'
+s.draw_on = 'SURFACE'
+
+# The drawing itself, with a made-up view and mouse (background Blender has neither)
+
+
+class Shapes(list):
+    def add(self):
+        self.append(Bag(points=Shapes()))
+        return self[-1]
+
+
+class Camera:
+    """What view3d_utils reads of a 3D view 1000 x 800 pixels big, looking from `eye` at `at`."""
+    def __init__(self, eye, at=(0, 0, 0), ortho=0.0, up='Y'):
+        way = Vector(at) - Vector(eye)
+        self.turned = Matrix.Translation(eye) @ way.to_track_quat('-Z', up).to_matrix().to_4x4()
+        self.view_matrix = self.turned.inverted()
+        self.is_perspective, self.view_perspective = not ortho, 'ORTHO' if ortho else 'PERSP'
+        n, f, a = 0.1, 100.0, 1000 / 800
+        if ortho:  # `ortho` is how high the view is
+            rows = ((2 / (ortho * a), 0, 0, 0), (0, 2 / ortho, 0, 0), (0, 0, -2 / (f - n), -(f + n) / (f - n)), (0, 0, 0, 1))
+        else:
+            rows = ((2 / a, 0, 0, 0), (0, 2, 0, 0), (0, 0, -(f + n) / (f - n), -2 * f * n / (f - n)), (0, 0, -1, 0))
+        self.perspective_matrix = Matrix(rows) @ self.view_matrix
+
+
+class Hand:
+    """The drawing operator, driven by hand: every method of it is the real one but the last (_finish)."""
+    def __init__(self, camera, **props):
+        rna = bpy.ops.view3d.shape_draw.get_rna_type().properties
+        for q in rna:
+            if q.type == 'COLLECTION':
+                setattr(self, q.identifier, Shapes())
+            elif q.type != 'POINTER':
+                setattr(self, q.identifier, tuple(q.default_array) if getattr(q, "is_array", False) else q.default)
+        for k, v in props.items():
+            setattr(self, k, v)
+        self.said, self.header, self.done = [], "", False
+        area = Bag(type='VIEW_3D', tag_redraw=lambda: None, header_text_set=lambda s: setattr(self, "header", s or ""))
+        self.context = Bag(
+            scene=scene, view_layer=bpy.context.view_layer, mode=bpy.context.mode, region=Bag(width=1000, height=800),
+            region_data=camera, area=area, space_data=area, workspace=Bag(status_text_set=lambda s: None),
+            window_manager=Bag(modal_handler_add=lambda op: None), visible_objects=bpy.context.visible_objects,
+            evaluated_depsgraph_get=bpy.context.evaluated_depsgraph_get,
+            objects_in_mode_unique_data=[o for o in bpy.context.view_layer.objects if o.mode == 'EDIT'])
+        self.mouse = (500, 400)
+
+    def report(self, _kind, text):
+        self.said.append(text)
+
+    def _finish(self, context):
+        self._cleanup(context)
+        self.done = True
+        return {'FINISHED'}
+
+    def ev(self, t, v='PRESS', mouse=None, start=False, ctrl=True):
+        self.mouse = mouse or self.mouse
+        e = Bag(type=t, value=v, mouse_region_x=self.mouse[0], mouse_region_y=self.mouse[1], ctrl=ctrl, shift=False,
+                alt=False, oskey=False)
+        return self.invoke(self.context, e) if start else self._modal(self.context, e)
+
+    def click(self, x, y, start=False):
+        self.ev('LEFTMOUSE', mouse=(x, y), start=start)
+        if not self.done:
+            self.ev('LEFTMOUSE', 'RELEASE')
+
+    def rect(self, a, b):
+        scene.shape_draw.mode = 'RECT'
+        self.click(*a, start=True)
+        self.click(*b)
+        return self
+
+
+for _k, _v in sd.VIEW3D_OT_shape_draw.__dict__.items():
+    if _k not in Hand.__dict__ and _k not in {'bl_rna', 'properties', '__annotations__', '__doc__', '__module__'}:
+        setattr(Hand, _k, _v)
+fresh_cube()
+box = bpy.context.active_object
+bpy.context.view_layer.update()
+scene.cursor.location, scene.cursor.rotation_euler = (0.5, 0.2, 1.5), (0.3, -0.4, 0.5)
+corner_view, side = Camera((6, -7, 5)), Camera((-6, -5, 7))
+for draw_on, ortho in (('VIEW', 0), ('VIEW', 6), ('CURSOR', 0), ('CURSOR', 6), ('GROUND', 0)):
+    s.draw_on = draw_on
+    cam = Camera((6, -7, 5), ortho=ortho)
+    h = Hand(cam).rect((300, 300), (650, 520))
+    assert h.stage == 'EXTRUDE' and h.free_plane and h.smap is None and h.locked_target == box.name and not h.said, h.said
+    o, n, x = h.plane
+    want = cam.turned if draw_on == 'VIEW' else scene.cursor.matrix if draw_on == 'CURSOR' else Matrix()
+    assert (n - want.col[2].xyz).length < 1e-5 and (x - want.col[0].xyz).length < 1e-5
+    assert abs((o - (scene.cursor.location if draw_on != 'GROUND' else Vector())).dot(n)) < 1e-5
+    # every corner is where it was clicked
+    spots = [h._to_px(h.context, h._to_world(q["co"])) for q in h.pts]
+    assert min((p - Vector((300, 300))).length for p in spots) < 0.1 and min((p - Vector((650, 520))).length for p in spots) < 0.1
+    h.ev('MOUSEMOVE', '', (650, 620))
+    up = h.cur_height
+    assert up > 0.05, up
+    # turning the view, zooming, or straight on and then not: the height stays, and goes on from there
+    for cam in (side, Camera((3, -3, 3)), Camera((0.5, 0.2, 9), at=(0.5, 0.2, 0)), Camera((6, -7, 5), ortho=9)):
+        h.context.region_data = cam
+        h.ev('MOUSEMOVE', '', (430, 350))
+        assert abs(h.cur_height - up) < 1e-4, (h.cur_height, up)
+        h.ev('MOUSEMOVE', '', (430, 351))
+        assert 0 < abs(h.cur_height - up) < 0.2, (h.cur_height, up)
+        h.ev('MOUSEMOVE', '', (430, 350))
+    h.ev('LEFTMOUSE')
+    assert h.done and not sd._RUNNING[0]
+    print("DRAW_ON", draw_on, "ortho" if ortho else "perspective", round(up, 3))
+# the height never jumps while the mouse moves, however near to straight down the view is
+s.draw_on = 'GROUND'
+for lean in (0, 1, 2.5, 4, 8):
+    h = Hand(Camera((0.01, -lean, 9))).rect((600, 480), (700, 560))
+    was, steps = h.cur_height, []
+    for k in range(1, 300):
+        h.ev('MOUSEMOVE', '', (700, 560 - 2 * k if k < 150 else 260 + 2 * (k - 150)))
+        steps.append(abs(h.cur_height - was))
+        was = h.cur_height
+    usual = sorted(steps)[len(steps) // 2]
+    print("SMOOTH", lean, round(usual, 4), round(max(steps), 4))
+    assert usual > 0 and max(steps) < 1.0, (lean, usual, max(steps))
+    h.ev('ESC')
+# on a surface, it's the face under the mouse (and the ground off it)
+s.draw_on = 'SURFACE'
+h = Hand(Camera((0.5, -1, 9), at=(0.5, -1, 0), ortho=8)).rect((430, 480), (470, 520))
+assert not h.free_plane and h.locked_target == box.name and h.plane[1].z > 0.999 and abs(h.plane[0].z - 1) < 1e-5
+h.ev('ESC')
+h = Hand(Camera((0.5, -1, 9), at=(0.5, -1, 0), ortho=8)).rect((800, 100), (900, 200))
+assert not h.free_plane and not h.locked_target and abs(h.plane[0].z) < 1e-6
+h.ev('ESC')
+# a cut on a plane of its own goes whichever way it's pulled, and says what it cuts
+s.draw_on = 'VIEW'
+h = Hand(corner_view, attach='CUT', use_wall=True, floor=0.1).rect((300, 300), (650, 520))
+h.ev('MOUSEMOVE', '', (650, 560))
+assert h.cur_height > 0 and "Cut from Cube" in h.header and not h._floored(), h.header
+h.ev('MOUSEMOVE', '', (650, 400))
+assert h.cur_height < 0
+h.ev('B')
+assert h.cur_symmetric
+h.ev('ESC')
+box.select_set(False)
+h = Hand(corner_view, attach='CUT').rect((300, 300), (650, 520))
+h.ev('MOUSEMOVE', '', (650, 560))
+assert not h.locked_target and "Nothing selected to cut" in h.header, h.header
+h.ev('ESC')
+# where the plane can't be reached it says so, and drawing goes on from a better one
+for draw_on, cam, word in (('GROUND', Camera((0, -9, 0), ortho=8, up='Y'), "ground"),
+                           ('GROUND', Camera((0, -9, 1), at=(0, 0, 4)), "ground"),
+                           ('SURFACE', Camera((4, -9, 0), at=(4, 0, 0), ortho=1), "ground"),
+                           ('VIEW', Camera((0, -9, 0), at=(0, -20, 0)), "behind you")):
+    s.draw_on, s.mode = draw_on, 'OUTLINE'
+    h = Hand(cam)
+    h.click(500, 400, start=True)
+    assert h.plane is None and not h.pts and len(h.said) == 1 and word in h.said[0], (draw_on, h.said)
+    s.draw_on, h.context.region_data = 'VIEW', corner_view
+    for x, y in ((300, 300), (600, 300), (600, 500), (300, 300)):
+        h.click(x, y)
+    assert h.stage == 'EXTRUDE' and len(h.pts) == 3 and len(h.said) == 1
+    h.ev('ESC')
+# in Edit Mode it's the mesh being edited, pushed to cut and pulled to join
+box.select_set(True)
+bpy.ops.object.mode_set(mode='EDIT')
+h = Hand(corner_view).rect((300, 300), (650, 520))
+h.ev('MOUSEMOVE', '', (650, 560))
+assert h.header.endswith("Join") and not h.locked_target, h.header
+h.ev('MOUSEMOVE', '', (650, 400))
+assert h.header.endswith("Cut"), h.header
+h.ev('ESC')
+bpy.ops.object.mode_set(mode='OBJECT')
+s.draw_on, s.mode = 'SURFACE', 'OUTLINE'
+scene.cursor.location, scene.cursor.rotation_euler = (0, 0, 0), (0, 0, 0)
+
+# off and on again leaves nothing of it behind
+sd.unregister()
+assert sd._on_change not in bpy.app.handlers.depsgraph_update_post and not sd._CAGES and not sd._WRAPS
+sd.register()
+sd.unregister()
 
 print("ALL_OK")

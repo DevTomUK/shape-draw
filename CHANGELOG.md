@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.6.0 (in progress)
+
+- Edit Mode: Draw Shape is in Edit Mode's toolbar too (and in its Add menu), and the shape goes
+  straight into the mesh you're editing. Pull it out of the mesh to join it on, push it in to cut.
+  The setting in the tool header and redo panel can also be fixed to Join, Cut or Separate (added
+  as a part of its own). The new faces are left selected, ready to extrude, inset or bevel, and
+  hollow, repeat, text, holes, taper, bevel and wrapping all work there. Only the parts of the mesh
+  the shape reaches are touched: hidden faces, UV maps, materials, vertex groups and seams stay. With
+  modifiers on, you draw on the mesh itself, not on its smoothed or mirrored look. E, R, P, C and M
+  keep their Edit Mode jobs there; Q picks the shape.
+- Draw On, in the tool header (suggested by Rawz in a review): what the first click starts the shape
+  on. Surface is the face under the mouse, as before. Ground is always the ground, even over an
+  object. View is a plane facing you, through the 3D cursor, and 3D Cursor is the cursor's own plane,
+  at whatever angle it's turned to. The snap grid lies on that plane, starting from the cursor. On
+  anything but Surface, Attach works with the selected object, so you can cut right through it from
+  any side, either way or both ways at once; in Edit Mode it's the mesh you're editing. It takes the
+  place of the Draw on Surfaces tick box: files saved with that off open set to Ground.
+- Turning or zooming the view while pulling a shape up no longer changes its height, and the height
+  no longer jumps when you look almost straight down at the shape.
+- Clicking where the ground can't be drawn on (from a front or side view, say) tells you why nothing
+  happened, and a click above the horizon no longer puts a point behind you.
+- Alt makes a sharp corner after a curve while drawing: held while you drag, or at the next click,
+  the next edge leaves the point straight. Drag the last point again with Alt to give that edge a
+  curve of its own. In Edit Outline a point broken with Alt is a real corner now (a crisp edge, and
+  bevelled), its two handles stay independent, and corners show their handles too.
+- The Curve result follows curved surfaces: Blender only fills flat curves, so there the shape is
+  made as a mesh, as it was already drawn before finishing. On flat faces it's still a curve.
+- A toolbar icon of its own, designed after an idea by A16D.
+- Joining onto a face could leave the shape as a separate piece inside the same mesh, resting on it
+  without being connected (a rounding error). It's always connected now, and flush with an edge it no
+  longer leaves hair-thin faces there.
+- A shape joined onto a curved surface no longer leaves tiny bubbles inside where the two meet.
+- Cuts wrapped round a tight bend, deeper than the bend itself: on Blender 4.2 to 4.4 (and on open
+  meshes in any version) such a cut could make the whole object vanish, or do nothing. It now cuts.
+  Wrapped right round something thin, a cut stops where its sides meet instead of turning inside out
+  and leaving a lump in the middle, and in Edit Mode no loose crumbs are left in it.
+- Edit Outline says so, instead of undoing the changes, when a shape's mesh has been changed since
+  it was drawn (in Edit Mode, or by joining something onto it).
+
 ## 0.5.0
 
 - Hollow (W while pulling a shape up, or in the tool header and redo panel): hollows the shape

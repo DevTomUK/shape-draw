@@ -25,6 +25,7 @@ Pick **Draw Shape** in the toolbar (or Add > Draw Shape).
 | --- | --- |
 | Click | sharp corner |
 | Click and drag | smooth curved point |
+| Alt, while dragging or at the next click | sharp corner after a curve: the next edge leaves it straight |
 | Click the first point, or Enter | close the outline |
 | Type a number | exact length for the next edge (Enter places it, Esc stops typing) |
 | Shift | lock the edge to 15° steps |
@@ -34,6 +35,8 @@ Pick **Draw Shape** in the toolbar (or Add > Draw Shape).
 | Q | every shape: polygons, stars, cogs, slots, brackets, arrows, text... |
 | M | mirror: off, left / right, up / down |
 | Right-click / Esc | cancel |
+
+Drag the last point again with **Alt** to give its next edge a curve of its own. (With Blender's *Emulate 3 Button Mouse* on, Alt+click turns the view, so hold Alt while you're still dragging.)
 
 Points snap to the corners, edge middles and edges of the face you're drawing on (a cyan marker shows it), as well as to the grid.
 
@@ -60,6 +63,14 @@ Points snap to the corners, edge middles and edges of the face you're drawing on
 | W | hollow it out, with walls of a set thickness |
 | Click / Enter | finish |
 | Right-click | back to drawing |
+
+### Edit Mode
+
+**Draw Shape** is in Edit Mode's toolbar too. There the shape goes straight into the mesh you're editing: **pull it out to join it on, push it in to cut**. It leaves the new faces selected, ready to extrude, inset or bevel.
+
+The **Mesh** setting in the tool header (**In Edit Mode** in the redo panel) can also be fixed to **Join**, **Cut** or **Separate**, which adds the shape as a part of its own. A shape drawn off the mesh is always separate, unless you pick Join or Cut.
+
+Everything on this page works there, apart from **Edit Outline** and curve output: once it's in the mesh, it's just mesh. Before the first click only **Q** changes the shape, so E, R, P, C and M keep their Edit Mode jobs. A mesh with shape keys can't be cut or joined without breaking them, so shapes are added to it as separate parts.
 
 ### Holes and pieces
 
@@ -111,7 +122,7 @@ With the Draw Shape tool active, point at a shape and press **E** (or select it 
 
 | Edit Outline | |
 | --- | --- |
-| Drag a point or handle | move it (Alt on a handle breaks the curve) |
+| Drag a point or handle | move it (Alt on a handle makes a corner, each side on its own) |
 | Click an edge | add a point there |
 | V / double-click a point | corner or curve |
 | F | round the corner under the mouse (or every corner), move or type the radius |
@@ -133,7 +144,22 @@ In the tool header (and redo panel), **Wrap to Surface** switches this on or off
 
 Click a face of another object to start the shape on that face. Then use **Attach** in the redo panel to parent the shape to that object, join it in, or cut it in with a live boolean.
 
-Tool settings (header or N panel): shape and its options (and the words and font for Text), grid step and snapping, snapping to geometry, Lock to Axis, Mirror, Hollow (with Wall and Floor), Draw on Surfaces, Attach, Surface Material, Wrap to Surface, Base Fillet.
+### Draw at any angle
+
+**Draw On**, in the tool header, sets what the first click starts the shape on:
+
+| Draw On | |
+| --- | --- |
+| Surface | the face under the mouse, or the ground where there isn't one |
+| Ground | the ground, even over an object |
+| View | a plane facing you, through the 3D cursor. It stays put after the first click, so you can turn the view while pulling the shape up |
+| 3D Cursor | the 3D cursor's own plane, at whatever angle it's turned to |
+
+For a front or side drawing, pick View and press numpad 1 or 3 first. To draw at an angle of your own, turn the 3D cursor (in the sidebar's View tab), or use the Cursor tool with its Orientation set to Geometry to lay it on a face.
+
+On anything but Surface, **Attach** works with the selected object, so a cut can go right through it from any side, either way or (with B) both ways at once. In Edit Mode it's the mesh you're editing: push to cut, pull to join.
+
+Tool settings (header or N panel): shape and its options (and the words and font for Text), grid step and snapping, snapping to geometry, Lock to Axis, Mirror, Hollow (with Wall and Floor), Draw On, Attach, Surface Material, Wrap to Surface, Base Fillet.
 
 ![A bit of everything: a name plate with screw holes and raised words, a mug with a word wrapped round it, a star on a ball, a fox's face drawn half and mirrored, a cog with a hub, a cone and a heart](listing/previews_16x9/12-showcase.png)
 
@@ -144,6 +170,7 @@ Everything lives in this folder:
 ```
 shape_draw.py           the add-on (one file)
 __init__.py             extension entry point (imports shape_draw)
+tool_icon.dat           the toolbar icon, made by listing/make_tool_icon.py
 blender_manifest.toml   extension manifest: id, version, tags, build excludes
 LICENSE                 GPL-3.0-or-later
 CHANGELOG.md            release notes, one "## <version>" section per release
@@ -167,3 +194,5 @@ Blender is found automatically; set `BLENDER` to its path if it isn't.
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+Thanks to A16D for the toolbar icon's design.

@@ -168,4 +168,16 @@ for pts in (sd.star_points((0.13, 0.07), 1, 1.3, 5, 0.4), sd.gear_points((0, 0),
     sp = sd.wrap_spacing_xy(ring, 24)
     ring = [q[0] for q in sd.resample_ring([(q, True, False) for q in ring], sp)]
     assert sorted(sd.fill_points(ring, sp)) == brute_fill(ring, sp)
+# handles: a curve, a corner with Alt, and a corner whose next edge curves its own way
+pt = c((1, 1))
+pulled = sd.pull_handles(pt, (2, 1))
+assert pulled == {"co": (1, 1), "h_in": (0, 1), "h_out": (2, 1), "smooth": True}
+sharp = sd.pull_handles(pt, (2, 1), alt=True)
+assert sharp == {"co": (1, 1), "h_in": (0, 1), "h_out": (1, 1), "smooth": False} == sd.straight_on(pulled)
+own = sd.pull_handles(pulled, (1, 3), alt=True, again=True)
+assert own == {"co": (1, 1), "h_in": (0, 1), "h_out": (1, 3), "smooth": False}
+assert sd.pull_handles(sharp, (1, 3), again=True)["h_in"] == (1, -1)  # without Alt: a smooth curve again
+assert sd.straight_on(pt) is pt and not sd.curved(pt) and sd.curved(sharp) and sd.curved(pulled)
+assert sd.outline_ok([pt, dict(sharp, co=(3, 1), h_out=(3, 1), h_in=(2, 3))]) and not sd.outline_ok([pt, pt])
+assert sd.segment_is_straight(sharp, c((4, 4))) and not sd.segment_is_straight(c((0, 0)), sharp)
 print("SMOKE_OK")

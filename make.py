@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -95,7 +96,7 @@ def cmd_build():
         os.remove(zpath)
     run([find_blender(), "--command", "extension", "build", "--output-dir", DIST])
     names = zipfile.ZipFile(zpath).namelist()
-    expected = {"__init__.py", "shape_draw.py", "blender_manifest.toml", "LICENSE"}
+    expected = {"__init__.py", "shape_draw.py", "tool_icon.dat", "blender_manifest.toml", "LICENSE"}
     if set(names) != expected:
         sys.exit(f"Unexpected zip contents: {sorted(names)}")
     print(f"built {os.path.relpath(zpath, HERE)} ({os.path.getsize(zpath) // 1024} KB): {', '.join(sorted(names))}")
@@ -110,14 +111,18 @@ def cmd_install():
 
 def cmd_uitest():
     """Opens a Blender window and drives every feature with simulated input events."""
-    out = run([find_blender(), "--factory-startup", "--enable-event-simulate",
-               "--window-geometry", "0", "0", "1600", "900",
-               "--python", os.path.join("tests", "ui_events_test.py")])
+    # A closing Blender saves what's open for File > Recover > Last Session: in a temp folder of its
+    # own, so the tests never write over the one from your own work
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as own:
+        os.environ.update({k: own for k in ("TEMP", "TMP", "TMPDIR")})
+        out = run([find_blender(), "--factory-startup", "--enable-event-simulate",
+                   "--window-geometry", "0", "0", "1600", "900",
+                   "--python", os.path.join("tests", "ui_events_test.py")])
     checks = [ln for ln in out.splitlines() if ln.startswith("UI_CHECK")]
     for line in checks:
         print(line)
     # drawing errors are caught, so they can't break the viewport: here they fail the test
-    errors = sorted({ln for ln in out.splitlines() if re.match(r"Shape Draw [a-z ]*error:", ln)})
+    errors = sorted({ln for ln in out.splitlines() if re.match(r"Shape Draw [a-z ]*error:|Traceback ", ln)})
     if errors:
         print("\n".join(errors))
         sys.exit(f"UI test failed: {len(errors)} drawing or text errors")
